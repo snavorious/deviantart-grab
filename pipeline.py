@@ -97,7 +97,7 @@ TRACKER_HOST = "legacy-api.arpa.li"
 MULTI_ITEM_SIZE = 1000
 LUA_SCRIPT = 'deviantart.lua'
 USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
-USE_IMPERSONATE = True
+USE_IMPERSONATE = False
 WAIT_SECONDS = 0.5
 EXTRA_WGET_ARGS = ['--header', 'Referer: https://www.deviantart.com/']
 

@@ -29,6 +29,10 @@ local last_status_code = 200
 local download_fallback_meta = {}
 local wb_tried = {}
 local discovered_outlinks = {}
+local url_item = {}
+local aborted_items = {}
+local url_tries = {}
+local url_status = {}
 
 local function is_internal_host(host)
   if not host or host == "" then
@@ -57,14 +61,19 @@ local function extract_outlinks(text)
 end
 
 abort_item = function(item)
-  abortgrab = true
   if not item then
     item = item_name
   end
-  if item and not bad_items[item] then
-    io.stdout:write("Aborting item " .. tostring(item) .. ".\n")
-    io.stdout:flush()
-    bad_items[item] = true
+  if item then
+    aborted_items[item] = true
+    if item == item_name then
+      abortgrab = true
+    end
+    if not bad_items[item] then
+      io.stdout:write("Aborting item " .. tostring(item) .. ".\n")
+      io.stdout:flush()
+      bad_items[item] = true
+    end
   end
 end
 
@@ -294,6 +303,7 @@ compute_tile_offsets = function(total, tile)
 end
 
 local function probe_ok(u)
+  http.TIMEOUT = 15
   local ok_req, _, code = pcall(https.request, {
     url = u,
     method = "GET",
@@ -366,6 +376,7 @@ local function queue_crop_windows(meta, queue_url)
 end
 
 local function wayback_snapshots(orig_url)
+  http.TIMEOUT = 15
   local key = string.gsub(orig_url, "^https?://", "")
   local q = "http://web.archive.org/cdx/search/cdx?url=" .. urlparse.escape(key)
     .. "&output=text&fl=timestamp,original,statuscode&filter=statuscode:200&collapse=digest&limit=8"
@@ -417,15 +428,24 @@ find_item = function(url)
 end
 
 set_item = function(url)
+  if url_item[url] then
+    local owner = url_item[url]
+    if owner ~= item_name then
+      item_name = owner
+      abortgrab = (aborted_items[owner] == true)
+    end
+    return
+  end
   local found = find_item(url)
   if found then
     item_type = found["type"]
     item_value = found["value"]
+    url_item[url] = found["raw"]
     if found["raw"] ~= item_name then
-      abortgrab = false
       retry_url = false
       tries = 0
       item_name = found["raw"]
+      abortgrab = (aborted_items[item_name] == true)
       print("Archiving item " .. item_name)
     end
   end
@@ -453,7 +473,8 @@ end
 wget.callbacks.get_urls = function(file, url, is_css, iri)
   local urls = {}
   downloaded[url] = true
-  if abortgrab then
+  local owner = url_item[url] or item_name
+  if owner and aborted_items[owner] then
     return urls
   end
 
@@ -464,12 +485,14 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
     end
     seen[u] = true
     addedtolist[u] = true
+    url_item[u] = owner
     table.insert(urls, {url = u, headers = {["Referer"] = "https://www.deviantart.com/"}})
   end
 
   -- Fallback from failed file.download token to /v1/crop/ windows
+  local code = url_status[url] or last_status_code
   local fb_meta = download_fallback_meta[url]
-  if fb_meta and last_status_code ~= 200 then
+  if fb_meta and code ~= 200 then
     queue_crop_windows(fb_meta, queue_url)
     return urls
   end
@@ -477,8 +500,53 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
   local is_da_page = string.match(url, "^https?://[^/]*deviantart%.com/") ~= nil
   local wb_orig = string.match(url, "^https?://web%.archive%.org/web/%d+id_/(https?://.+)$")
 
+  -- Direct WixMP preview URL item (e.g. url:https://images-wixmp-.../v1/fill/...?token=...)
+  if not fb_meta and string.find(url, "wixmp%.com") and not string.find(url, "/v1/crop/", 1, true) then
+    local base = string.match(url, "(https://images%-wixmp%-[a-f0-9]+%.wixmp%.com/f/[0-9a-f%-]+/[A-Za-z0-9_%-]+%.[A-Za-z0-9]+)")
+    local tok = string.match(url, "[?&]token=([^&%s]+)")
+    if base and tok then
+      local path = string.match(base, "wixmp%.com(/f/.+)$")
+      local fname = string.match(path, "/([^/]+)$") or "deviantart"
+      local dev_prefix = string.match(fname, "^([^%-]+)") or "deviantart"
+      local ext = string.lower(string.match(base, "%.([A-Za-z0-9]+)$") or "jpg")
+      if ext == "jpeg" then ext = "jpg" end
+      local payload = decode_jwt_payload(tok)
+      local is_ops = false
+      local max_w, max_h = 1280, 1280
+      if payload and type(payload["aud"]) == "table" and type(payload["obj"]) == "table" then
+        for _, a in ipairs(payload["aud"]) do
+          if string.find(a, "image.operations", 1, true) then
+            is_ops = true
+          end
+        end
+        local first = payload["obj"][1]
+        local o = (type(first) == "table" and type(first[1]) == "table") and first[1] or first
+        if type(o) == "table" then
+          max_w = tonumber(string.match(tostring(o["width"] or ""), "(%d+)")) or max_w
+          max_h = tonumber(string.match(tostring(o["height"] or ""), "(%d+)")) or max_h
+        end
+      end
+      if is_ops then
+        local pn = string.match(url, "/([A-Za-z0-9_]+)%-[cfp][A-Za-z0-9_%-]*%.[A-Za-z]+")
+        queue_crop_windows({
+          base = base,
+          path = path,
+          ext = ext,
+          dev_prefix = dev_prefix,
+          pretty_name = pn or ("deviantart-" .. dev_prefix),
+          ops_token = tok,
+          max_w = max_w,
+          max_h = max_h,
+          width = nil,
+          height = nil,
+        }, queue_url)
+      end
+    end
+    return urls
+  end
+
   -- Wayback CDX fallback when deviantart.com refuses (403 WAF) or 404s
-  if is_da_page and (last_status_code == 403 or last_status_code == 404) then
+  if is_da_page and (code == 403 or code == 404) then
     if not wb_tried[url] then
       wb_tried[url] = true
       local snaps = wayback_snapshots(url)
@@ -487,8 +555,8 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
         return urls
       end
     end
-    if last_status_code == 403 then
-      abort_item()
+    if code == 403 then
+      abort_item(owner)
     end
     return urls
   end
@@ -629,9 +697,14 @@ wget.callbacks.write_to_warc = function(url, http_stat)
   local status_code = http_stat["statcode"]
   local url_str = url["url"]
   last_status_code = status_code
+  url_status[url_str] = status_code
   set_item(url_str)
-  if not item_name then
+  local owner = url_item[url_str] or item_name
+  if not owner then
     abort_item()
+    return false
+  end
+  if aborted_items[owner] then
     return false
   end
 
@@ -653,6 +726,7 @@ wget.callbacks.write_to_warc = function(url, http_stat)
   end
 
   retry_url = false
+  url_tries[url_str] = 0
   return true
 end
 
@@ -660,6 +734,7 @@ wget.callbacks.httploop_result = function(url, err, http_stat)
   local status_code = http_stat["statcode"]
   local url_str = url["url"]
   last_status_code = status_code
+  url_status[url_str] = status_code
   if killgrab then
     return wget.actions.ABORT
   end
@@ -668,8 +743,9 @@ wget.callbacks.httploop_result = function(url, err, http_stat)
     return wget.actions.EXIT
   end
   set_item(url_str)
-  if abortgrab then
-    abort_item()
+  local owner = url_item[url_str] or item_name
+  if owner and aborted_items[owner] then
+    abort_item(owner)
     return wget.actions.EXIT
   end
   if download_fallback_meta[url_str] and (status_code == 401 or status_code == 403 or status_code == 404) then
@@ -680,20 +756,27 @@ wget.callbacks.httploop_result = function(url, err, http_stat)
   end
   if retry_url or status_code == 0 or status_code == 429 or status_code >= 500 then
     retry_url = false
-    tries = tries + 1
-    if tries > 5 then
+    local t = (url_tries[url_str] or 0) + 1
+    url_tries[url_str] = t
+    tries = t
+    if t > 5 then
+      url_tries[url_str] = 0
       tries = 0
-      abort_item()
+      if download_fallback_meta[url_str] and download_fallback_meta[url_str].ops_token then
+        return wget.actions.EXIT
+      end
+      abort_item(owner)
       return wget.actions.EXIT
     end
     local sleep_time = math.max(2, math.random(
-      math.floor(math.pow(2, tries - 0.5)),
-      math.floor(math.pow(2, tries))
+      math.floor(math.pow(2, t - 0.5)),
+      math.floor(math.pow(2, t))
     ))
     os.execute("sleep " .. sleep_time)
     return wget.actions.CONTINUE
   end
   downloaded[url_str] = true
+  url_tries[url_str] = 0
   tries = 0
   return wget.actions.NOTHING
 end
