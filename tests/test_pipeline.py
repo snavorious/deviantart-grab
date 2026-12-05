@@ -1,672 +1,150 @@
-#!/usr/bin/env python3
-"""Offline test of pipeline.py with seesaw stubbed out.
-
-seesaw itself needs tornado 4.x, which will not install on a modern Python, so
-this test injects a minimal stub module tree and then exercises everything the
-pipeline actually owns:
-
-  * ResolveItem       -- item_name parsing for all three item types + bare ids
-  * PrepareDirectories-- per-item dir and ArchiveTeam `warc_file_base` naming
-  * ArchiveItem       -- per-item WARC is written with the conventional
-                         warcinfo headers, `_data.txt` manifest is produced,
-                         and a page with nothing archivable raises (so seesaw
-                         retries and the tracker requeues)
-  * SetBadUrls        -- reduces item_name to the sub-items actually archived
-  * MoveFiles         -- refuses an empty or uncompressed WARC, then promotes
-  * pipeline shape    -- the canonical 10-stage order, the `/multi=1000/`
-                         tracker url, ending in MaybeSendDoneToTracker
-
-Run: python3 tests/test_pipeline.py
-"""
+import base64
 import gzip
-import json
+import hashlib
 import os
-import re
 import shutil
+import subprocess
 import sys
 import tempfile
-import types
+import unittest
 
-ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir)
-sys.path.insert(0, ROOT)
+REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-
-# --------------------------------------------------------------------------
-# seesaw stub
-# --------------------------------------------------------------------------
-class _Item(dict):
-    def log(self, *a):
-        pass
-
-    def log_output(self, *a):
-        pass
+for _p in ("/tmp/seesaw_deps", "/tmp/pydeps"):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
 
 
-class SimpleTask(object):
-    def __init__(self, name):
-        self.name = name
-
-    def process(self, item):
-        raise NotImplementedError
-
-
-class LimitConcurrent(object):
-    def __init__(self, n, task):
-        self.n, self.task = n, task
+def _find_lua():
+    for cand in ("/tmp/lua51/bin/lua", shutil.which("lua5.1"), shutil.which("lua")):
+        if cand and os.path.exists(cand):
+            return cand
+    return None
 
 
-class Task(object):
-    pass
+def _make_fake_wget(tmpdir):
+    path = os.path.join(tmpdir, "wget-at")
+    with open(path, "w") as fh:
+        fh.write("#!/bin/sh\necho 'GNU Wget 1.21.3-at.20260319.01'\n")
+    os.chmod(path, 0o755)
+    return path
 
 
-class NumberConfigValue(object):
-    def __init__(self, **kw):
-        self.kw = kw
+def _load_pipeline(tmpdir):
+    fake_wget = _make_fake_wget(tmpdir)
+    os.environ["WGET_AT_OVERRIDE"] = fake_wget
+    ns = {"downloader": "testnick"}
+    orig_cwd = os.getcwd()
+    try:
+        os.chdir(REPO_DIR)
+        code = open(os.path.join(REPO_DIR, "pipeline.py")).read()
+        exec(compile(code, os.path.join(REPO_DIR, "pipeline.py"), "exec"), ns)
+    finally:
+        os.chdir(orig_cwd)
+        os.environ.pop("WGET_AT_OVERRIDE", None)
+    return ns
 
 
-class ItemInterpolation(str):
-    pass
-
-
-class ItemValue(str):
-    pass
-
-
-class Pipeline(object):
-    def __init__(self, *tasks):
-        self.tasks = tasks
-
-
-class Project(object):
-    def __init__(self, title=None, project_html=None, **kw):
-        self.title = title
-        self.project_html = project_html
-
-
-def realize(x, item):
-    return x
-
-
-class _TrackerTask(SimpleTask):
-    """Stub for seesaw's tracker tasks.
-
-    Records the constructor args so the test can assert on the API url -- that
-    is where `/multi=N/` lives, and getting it wrong means the tracker hands out
-    one id per item and the whole multi-item path is dead code.
-    """
-    calls = []
-
-    def __init__(self, *a, **kw):
-        SimpleTask.__init__(self, "tracker-stub")
-        self.args, self.kwargs = a, kw
-        _TrackerTask.calls.append((type(self).__name__, a, kw))
-
-    # SendDoneToTracker's real API, which MaybeSendDoneToTracker overrides
-    def enqueue(self, item):
-        self.enqueued = item["item_name"]
-        return "enqueued"
-
-    def complete_item(self, item):
-        self.completed = item["item_name"]
-        return "completed"
-
-
-def _tracker_stub(*a, **kw):
-    return _TrackerTask(*a, **kw)
-
-
-def install_stub():
-    seesaw = types.ModuleType("seesaw")
-    seesaw.__version__ = "0.10.0"
-    for name, mod in (("config", None), ("item", None), ("pipeline", None),
-                      ("project", None), ("task", None), ("tracker", None),
-                      ("externalprocess", None), ("util", None)):
-        m = types.ModuleType("seesaw." + name)
-        setattr(seesaw, name, m)
-        sys.modules["seesaw." + name] = m
-    sys.modules["seesaw"] = seesaw
-
-    sys.modules["seesaw.config"].realize = realize
-    sys.modules["seesaw.config"].NumberConfigValue = NumberConfigValue
-    sys.modules["seesaw.item"].ItemInterpolation = ItemInterpolation
-    sys.modules["seesaw.item"].ItemValue = ItemValue
-    sys.modules["seesaw.pipeline"].Pipeline = Pipeline
-    sys.modules["seesaw.project"].Project = Project
-    t = sys.modules["seesaw.task"]
-    t.SimpleTask, t.LimitConcurrent, t.Task = SimpleTask, LimitConcurrent, Task
-    class ExternalProcess(Task):
-        def __init__(self, name, args, max_tries=1, accept_on_exit_code=None,
-                     retry_on_exit_code=None, env=None):
-            Task.__init__(self)
-            self.name = name
-            self.args = args
-            self.max_tries = max_tries
-            self.accept_on_exit_code = accept_on_exit_code or [0]
-            self.retry_on_exit_code = retry_on_exit_code
-            self.env = env
-    sys.modules["seesaw.externalprocess"].ExternalProcess = ExternalProcess
-    tr = sys.modules["seesaw.tracker"]
-    for fn in ("GetItemFromTracker", "PrepareStatsForTracker",
-               "UploadWithTracker"):
-        setattr(tr, fn, _TrackerTask)
-    # Must be a CLASS: pipeline.py subclasses it as MaybeSendDoneToTracker
-    tr.SendDoneToTracker = _TrackerTask
-    return seesaw
-
-
-install_stub()
-# `downloader` is injected into the pipeline module's globals by run-pipeline
-# (--concurrent N NICK sets it); supply it so the module can be imported here.
-import builtins                                            # noqa: E402
-builtins.downloader = "test-nick"
-import time as _time
-import pipeline as P
-P.ZstdDict.created = _time.time()
-P.DELAY = 0.0                                      # noqa: E402
-import dacore                                             # noqa: E402
-import warcutil                                            # noqa: E402
-
-
-def test_resolve():
-    r = P.ResolveItem()
-    cases = [
-        ("deviation:753186018", "deviation",
-         "https://www.deviantart.com/d/cgfe1u"),
-        # a bare base36 short id passes through verbatim (not to be confused
-        # with an asset filename prefix such as `dcgfe1u-...`)
-        ("deviation:cgfe1u", "deviation",
-         "https://www.deviantart.com/d/cgfe1u"),
-        ("user:avchonline", "user",
-         "https://www.deviantart.com/avchonline/gallery"),
-        ("url:https://www.deviantart.com/x/art/Y-1", "url",
-         "https://www.deviantart.com/x/art/Y-1"),
-        ("753186018", "deviation", "https://www.deviantart.com/d/cgfe1u"),
-        ("https://www.deviantart.com/x/art/Y-1", "url",
-         "https://www.deviantart.com/x/art/Y-1"),
+def _build_warc_record(wtype, uri, body_bytes, content_type="application/http; msgtype=response"):
+    payload_sha1 = b"sha1:" + base64.b32encode(hashlib.sha1(body_bytes).digest())
+    http_head = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n" if wtype == "response" else b""
+    block = http_head + body_bytes
+    block_sha1 = b"sha1:" + base64.b32encode(hashlib.sha1(block).digest())
+    hdrs = [
+        b"WARC/1.0",
+        b"WARC-Type: " + wtype.encode("ascii"),
+        b"WARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-000000000001>",
+        b"WARC-Date: 2026-12-04T00:00:00Z",
+        b"Content-Type: " + content_type.encode("ascii"),
+        b"Content-Length: " + str(len(block)).encode("ascii"),
+        b"WARC-Block-Digest: " + block_sha1,
     ]
-    for name, want_type, want_url in cases:
-        item = _Item(item_name=name)
-        r.process(item)
-        assert item["item_type"] == want_type, (name, item["item_type"])
-        assert item["url"] == want_url, (name, item["url"])
-    bad = _Item(item_name="bogus:thing")
-    try:
-        r.process(bad)
-        raise AssertionError("unknown item type was accepted")
-    except Exception as exc:
-        assert "Unknown item type" in str(exc)
-    print("test_pipeline: ResolveItem handles deviation/user/url + bare ids")
+    if uri:
+        hdrs.append(b"WARC-Target-URI: " + uri.encode("ascii"))
+    if wtype == "response":
+        hdrs.append(b"WARC-Payload-Digest: " + payload_sha1)
+    return b"\r\n".join(hdrs) + b"\r\n\r\n" + block + b"\r\n\r\n"
 
 
-def test_prepare_dirs():
-    tmp = tempfile.mkdtemp()
-    try:
-        item = _Item(item_name="deviation:753186018", data_dir=tmp)
-        P.PrepareDirectories(warc_prefix="deviantart").process(item)
-        assert os.path.isdir(item["item_dir"])
-        base = item["warc_file_base"]
-        # base name is warc_prefix-<sha1(item_name)>-<timestamp>, as in
-        # deviantart-grab (a multi-item name contains NULs and cannot be a
-        # filename)
-        import hashlib as _h
-        want_hash = _h.sha1(b"deviation:753186018").hexdigest()
-        assert base.startswith("deviantart-" + want_hash + "-"), base
-        assert os.path.exists(os.path.join(item["item_dir"], base + ".warc.gz"))
-        assert os.path.exists(os.path.join(item["item_dir"], base + "_data.txt"))
-    finally:
-        shutil.rmtree(tmp)
-    print("test_pipeline: PrepareDirectories makes the ArchiveTeam warc_file_base")
+class TestPipeline(unittest.TestCase):
+    def test_load_without_file_and_wget_args(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = _load_pipeline(tmp)
+            ns["ZstdDict"].created = 9e18
+            ns["ZstdDict"].data = None
+            class _Item(dict):
+                def log_output(self, m): pass
+            item = _Item({"item_name": 'deviation:586766169\x00user:testartist', "data_dir": tmp})
+            ns["PrepareDirectories"](ns["TRACKER_ID"]).process(item)
+            args = ns["WgetArgs"]().realize(item)
+            self.assertIn("--lua-script", args)
+            self.assertIn('deviantart.lua', args)
+            self.assertIn("--reject-reserved-subnets", args)
+            self.assertIn("item-name://" + 'deviation:586766169', args)
+            for seed in ['https://www.deviantart.com/d/9pcfo9', 'https://www.deviantart.com/testartist/gallery']:
+                self.assertIn(seed, args)
+            from seesaw.config import realize
+            env = realize(ns["_wget_env"](), item)
+            self.assertIn("item_map", env)
+            self.assertIn('deviation:586766169', env["item_map"])
+
+    def test_check_integrity_and_set_bad_urls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = _load_pipeline(tmp)
+            ns["ZstdDict"].created = 9e18
+            ns["ZstdDict"].data = None
+            class _Item(dict):
+                def log_output(self, m): pass
+            item = _Item({"item_name": 'deviation:586766169\x00user:testartist', "data_dir": tmp})
+            ns["PrepareDirectories"](ns["TRACKER_ID"]).process(item)
+            warc_path = "%(item_dir)s/%(warc_file_base)s.warc.%(warc_ext)s" % item
+            rec = _build_warc_record("response", "https://example.com/", b"hello world")
+            with gzip.open(warc_path, "wb") as gz:
+                gz.write(rec)
+            ns["CheckIntegrity"]().process(item)
+
+            bad_path = "%(item_dir)s/%(warc_file_base)s_bad-items.txt" % item
+            with open(bad_path, "w") as fh:
+                fh.write('deviation:586766169' + "\n")
+            ns["SetBadUrls"]().process(item)
+            self.assertEqual(item["item_name"], 'user:testartist')
+
+            with gzip.open(warc_path, "wb") as gz:
+                gz.write(rec.replace(b"hello world", b"corrupt!!!!"))
+            with self.assertRaises(Exception):
+                ns["CheckIntegrity"]().process(item)
+
+            ns["MoveFiles"]().process(item)
+            self.assertFalse(os.path.exists(item["item_dir"]))
+            self.assertTrue(os.path.exists("%(data_dir)s/%(warc_upload_name)s" % item))
+
+    def test_lua_script(self):
+        lua_bin = _find_lua()
+        if not lua_bin:
+            self.skipTest("lua 5.1 binary not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            mock_path = os.path.join(tmp, "mock.lua")
+            test_path = os.path.join(tmp, "run_test.lua")
+            with open(mock_path, "w") as fh:
+                fh.write(LUA_MOCK)
+            with open(test_path, "w") as fh:
+                fh.write('dofile("' + mock_path.replace("\\", "\\\\") + '")\n' + LUA_TEST_BODY)
+            env = dict(os.environ)
+            env["item_dir"] = tmp
+            env["warc_file_base"] = "test-0000"
+            env["item_map"] = '{"https://www.deviantart.com/d/9pcfo9":"deviation:586766169"}'
+            res = subprocess.run(
+                [lua_bin, test_path],
+                cwd=REPO_DIR,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + "\n" + res.stderr)
+            self.assertIn("LUA_TESTS_OK", res.stdout)
 
 
-def _fake_item(tmp, name="deviation:1"):
-    item = _Item(item_name=name, data_dir=tmp)
-    P.ResolveItem().process(item)
-    P.PrepareDirectories(warc_prefix="deviantart").process(item)
-    return item
+LUA_MOCK = '-- Minimal Lua 5.1 mock environment for unit-testing ArchiveTeam wget-at scripts\n\nlocal bit = {}\nfunction bit.band(a, b)\n  local res, p = 0, 1\n  while a > 0 and b > 0 do\n    if (a % 2 == 1) and (b % 2 == 1) then res = res + p end\n    a = math.floor(a / 2)\n    b = math.floor(b / 2)\n    p = p * 2\n  end\n  return res\nend\nfunction bit.rshift(a, n) return math.floor(a / (2 ^ n)) end\nfunction bit.lshift(a, n) return a * (2 ^ n) end\n\n-- socket.url polyfill\npackage.preload["socket.url"] = function()\n  local M = {}\n  function M.unescape(s)\n    return (string.gsub(s, "%%([0-9a-fA-F][0-9a-fA-F])", function(h)\n      return string.char(tonumber(h, 16))\n    end))\n  end\n  function M.escape(s)\n    return (string.gsub(s, "([^a-zA-Z0-9_%.~%-])", function(c)\n      return string.format("%%%02X", string.byte(c))\n    end))\n  end\n  function M.parse(url)\n    local t = {}\n    local rest = url\n    t.scheme, rest = string.match(rest, "^([a-zA-Z][a-zA-Z0-9%+%.%-]*):(.*)$")\n    if not t.scheme then rest = url end\n    if string.sub(rest, 1, 2) == "//" then\n      rest = string.sub(rest, 3)\n      t.authority, rest = string.match(rest, "^([^/%?#]*)(.*)$")\n      if t.authority then\n        local hp = t.authority\n        local at = string.find(hp, "@", 1, true)\n        if at then hp = string.sub(hp, at + 1) end\n        t.host, t.port = string.match(hp, "^([^:]+):?(.*)$")\n        if t.port == "" then t.port = nil end\n      end\n    end\n    local hash = string.find(rest, "#", 1, true)\n    if hash then\n      t.fragment = string.sub(rest, hash + 1)\n      rest = string.sub(rest, 1, hash - 1)\n    end\n    local q = string.find(rest, "?", 1, true)\n    if q then\n      t.query = string.sub(rest, q + 1)\n      rest = string.sub(rest, 1, q - 1)\n    end\n    t.path = rest\n    return t\n  end\n  function M.absolute(base, rel)\n    if string.match(rel, "^[a-zA-Z][a-zA-Z0-9%+%.%-]*://") then return rel end\n    local b = M.parse(base)\n    if string.sub(rel, 1, 2) == "//" then\n      return (b.scheme or "https") .. ":" .. rel\n    end\n    local origin = (b.scheme or "https") .. "://" .. (b.authority or "")\n    if string.sub(rel, 1, 1) == "/" then\n      return origin .. rel\n    end\n    if string.sub(rel, 1, 1) == "?" then\n      return origin .. (b.path or "/") .. rel\n    end\n    local dir = string.match(b.path or "/", "^(.*/)") or "/"\n    return origin .. dir .. rel\n  end\n  return M\nend\n\n-- utf8 polyfill for Lua 5.1\npackage.preload["utf8"] = function()\n  local M = {}\n  function M.char(...)\n    local out = {}\n    for i = 1, select("#", ...) do\n      local c = select(i, ...)\n      if c < 0x80 then\n        out[#out + 1] = string.char(c)\n      elseif c < 0x800 then\n        out[#out + 1] = string.char(0xC0 + math.floor(c / 64), 0x80 + (c % 64))\n      elseif c < 0x10000 then\n        out[#out + 1] = string.char(0xE0 + math.floor(c / 4096), 0x80 + (math.floor(c / 64) % 64), 0x80 + (c % 64))\n      else\n        out[#out + 1] = string.char(0xF0 + math.floor(c / 262144), 0x80 + (math.floor(c / 4096) % 64), 0x80 + (math.floor(c / 64) % 64), 0x80 + (c % 64))\n      end\n    end\n    return table.concat(out)\n  end\n  return M\nend\n\n-- htmlEntities polyfill\npackage.preload["htmlEntities"] = function()\n  local M = {}\n  local map = { amp = "&", lt = "<", gt = ">", quot = \'"\', apos = "\'", nbsp = " " }\n  function M.decode(s)\n    s = string.gsub(s, "&#([0-9]+);", function(n) return string.char(tonumber(n) % 256) end)\n    s = string.gsub(s, "&#[xX]([0-9a-fA-F]+);", function(h) return string.char(tonumber(h, 16) % 256) end)\n    s = string.gsub(s, "&([a-zA-Z]+);", function(k) return map[k] or ("&" .. k .. ";") end)\n    return s\n  end\n  return M\nend\n\n-- basexx polyfill\npackage.preload["basexx"] = function()\n  local M = {}\n  local b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"\n  function M.from_base64(data)\n    data = string.gsub(data, "[^" .. b64 .. "=]", "")\n    return (data:gsub(".", function(x)\n      if x == "=" then return "" end\n      local r, f = "", (b64:find(x, 1, true) - 1)\n      for i = 6, 1, -1 do r = r .. (f % 2^i - f % 2^(i-1) > 0 and "1" or "0") end\n      return r\n    end):gsub("%d%d%d?%d?%d?%d?%d?%d?", function(x)\n      if #x ~= 8 then return "" end\n      local c = 0\n      for i = 1, 8 do c = c + (x:sub(i,i) == "1" and 2^(8-i) or 0) end\n      return string.char(c)\n    end))\n  end\n  function M.to_base64(data)\n    return ((data:gsub(".", function(x)\n      local r, b = "", x:byte()\n      for i = 8, 1, -1 do r = r .. (b % 2^i - b % 2^(i-1) > 0 and "1" or "0") end\n      return r\n    end) .. "0000"):gsub("%d%d%d?%d?%d?%d?", function(x)\n      if #x < 6 then return "" end\n      local c = 0\n      for i = 1, 6 do c = c + (x:sub(i,i) == "1" and 2^(6-i) or 0) end\n      return b64:sub(c + 1, c + 1)\n    end) .. ({ "", "==", "=" })[#data % 3 + 1])\n  end\n  function M.from_url64(data)\n    data = string.gsub(string.gsub(data, "-", "+"), "_", "/")\n    local pad = (4 - (#data % 4)) % 4\n    data = data .. string.rep("=", pad)\n    return M.from_base64(data)\n  end\n  function M.to_hex(data)\n    return (string.gsub(data, ".", function(c) return string.format("%02X", string.byte(c)) end))\n  end\n  return M\nend\n\n-- Minimal JSON decoder/encoder for cjson mock\npackage.preload["cjson"] = function()\n  local M = { null = {} }\n  local function skip_ws(s, i)\n    local _, j = string.find(s, "^%s*", i)\n    return j + 1\n  end\n  local parse_val\n  local function parse_str(s, i)\n    i = i + 1\n    local out = {}\n    while i <= #s do\n      local c = string.sub(s, i, i)\n      if c == \'"\' then return table.concat(out), i + 1 end\n      if c == "\\\\" then\n        local n = string.sub(s, i + 1, i + 1)\n        if n == \'"\' or n == "\\\\" or n == "/" then out[#out + 1] = n; i = i + 2\n        elseif n == "n" then out[#out + 1] = "\\n"; i = i + 2\n        elseif n == "r" then out[#out + 1] = "\\r"; i = i + 2\n        elseif n == "t" then out[#out + 1] = "\\t"; i = i + 2\n        elseif n == "u" then\n          local hex = string.sub(s, i + 2, i + 5)\n          local cp = tonumber(hex, 16) or 32\n          if cp < 128 then out[#out + 1] = string.char(cp)\n          else out[#out + 1] = require("utf8").char(cp) end\n          i = i + 6\n        else out[#out + 1] = n; i = i + 2 end\n      else\n        out[#out + 1] = c; i = i + 1\n      end\n    end\n    error("unterminated string")\n  end\n  parse_val = function(s, i)\n    i = skip_ws(s, i)\n    local c = string.sub(s, i, i)\n    if c == \'"\' then return parse_str(s, i)\n    elseif c == "{" then\n      local obj = {}\n      i = skip_ws(s, i + 1)\n      if string.sub(s, i, i) == "}" then return obj, i + 1 end\n      while true do\n        local k; k, i = parse_str(s, i)\n        i = skip_ws(s, i)\n        assert(string.sub(s, i, i) == ":")\n        local v; v, i = parse_val(s, i + 1)\n        obj[k] = v\n        i = skip_ws(s, i)\n        local sep = string.sub(s, i, i)\n        if sep == "}" then return obj, i + 1 end\n        assert(sep == ",")\n        i = skip_ws(s, i + 1)\n      end\n    elseif c == "[" then\n      local arr = {}\n      i = skip_ws(s, i + 1)\n      if string.sub(s, i, i) == "]" then return arr, i + 1 end\n      while true do\n        local v; v, i = parse_val(s, i)\n        arr[#arr + 1] = v\n        i = skip_ws(s, i)\n        local sep = string.sub(s, i, i)\n        if sep == "]" then return arr, i + 1 end\n        assert(sep == ",")\n        i = skip_ws(s, i + 1)\n      end\n    elseif string.sub(s, i, i + 3) == "true" then return true, i + 4\n    elseif string.sub(s, i, i + 4) == "false" then return false, i + 5\n    elseif string.sub(s, i, i + 3) == "null" then return M.null, i + 4\n    else\n      local num = string.match(s, "^-?%d+%.?%d*[eE]?[+-]?%d*", i)\n      assert(num and #num > 0, "bad json at " .. i)\n      return tonumber(num), i + #num\n    end\n  end\n  function M.decode(s)\n    local v = parse_val(s, 1)\n    return v\n  end\n  function M.encode(v)\n    if v == M.null or v == nil then return "null" end\n    if type(v) == "boolean" or type(v) == "number" then return tostring(v) end\n    if type(v) == "string" then\n      return \'"\' .. string.gsub(v, \'[\\\\"\\n\\r\\t]\', {[\'\\\\\']=\'\\\\\\\\\',[\'"\']=\'\\\\"\',[\'\\n\']=\'\\\\n\',[\'\\r\']=\'\\\\r\',[\'\\t\']=\'\\\\t\'}) .. \'"\'\n    end\n    if type(v) == "table" then\n      local is_arr = (#v > 0)\n      local parts = {}\n      if is_arr then\n        for _, x in ipairs(v) do parts[#parts + 1] = M.encode(x) end\n        return "[" .. table.concat(parts, ",") .. "]"\n      else\n        for k, x in pairs(v) do parts[#parts + 1] = M.encode(tostring(k)) .. ":" .. M.encode(x) end\n        return "{" .. table.concat(parts, ",") .. "}"\n      end\n    end\n    return "null"\n  end\n  return M\nend\n\npackage.preload["ssl.https"] = function()\n  return {\n    requests = {},\n    mock_responses = {},\n    request = function(arg1, arg2)\n      local url = type(arg1) == "table" and arg1.url or arg1\n      table.insert(package.loaded["ssl.https"].requests, {url = url, body = arg2, opts = arg1})\n      local resp = package.loaded["ssl.https"].mock_responses[url]\n      if type(resp) == "function" then return resp(arg1, arg2) end\n      if resp then return resp.body, resp.code or 200, resp.headers or {}, "HTTP/1.1 200 OK" end\n      return \'{"status_code":200}\', 200, {}, "HTTP/1.1 200 OK"\n    end\n  }\nend\n\npackage.preload["socket.http"] = function()\n  return package.preload["ssl.https"]()\nend\n\npackage.preload["zlib"] = function()\n  return {\n    deflate = function()\n      return function(s) return s end\n    end\n  }\nend\n\npackage.preload["openssl.digest"] = function()\n  return {\n    new = function()\n      local buf = {}\n      return {\n        update = function(self, s) buf[#buf + 1] = s end,\n        final = function(self) return "0000000000000000" end\n      }\n    end\n  }\nend\n\nwget = {\n  callbacks = {},\n  actions = { NOTHING = 0, CONTINUE = 1, EXIT = 2, ABORT = 3 },\n  exits = { SUCCESS = 0, GENERIC_ERROR = 1, IO_FAIL = 3 }\n}\n'
 
-
-def test_archive_item():
-    tmp = tempfile.mkdtemp()
-    real = dacore.archive_url
-    dacore.archive_url = lambda url, d, warc=None, verify=False, log=print, delay=0.0, seen_images=None: {
-        "url": url,
-        "html_path": os.path.join(d, "page.html"),
-        "images": [{"path": "a.png", "route": "download", "exact_bytes": True}],
-        "comments": [{"id": 1}], "journal": None, "profile": None,
-    }
-    try:
-        item = _fake_item(tmp)
-        P.run_archive_item(item)
-        base = item["warc_file_base"]
-        warc_path = os.path.join(item["item_dir"], base + ".warc." + P.WARC_EXT)
-        data_path = os.path.join(item["item_dir"], base + "_data.txt")
-        assert os.path.getsize(warc_path) > 0, "WARC is empty"
-        assert P.WARC_EXT in ("gz", "zst")
-        records = list(warcutil.read_records(warc_path, zstd_dict=P.ZSTD_DICT))
-        assert records, "no WARC records could be read back"
-        head, payload = records[0]
-        assert head.startswith("WARC/1.0"), head[:40]
-        assert "WARC-Type: warcinfo" in head
-        # warcinfo FIELDS are the record payload, not header lines
-        fields = payload.decode("utf-8", "replace")
-        for want in ("software: " + warcutil.SOFTWARE,
-                     "format: WARC File Format 1.0",
-                     "operator: Archive Team",
-                     "x-wget-at-project-version: " + P.VERSION,
-                     "x-wget-at-project-name: " + P.TRACKER_ID,
-                     "x-wget-at-project-item-name: deviation:1",
-                     "deviantart-item-type: deviation",
-                     "deviantart-item-value: 1"):
-            assert want in fields, "missing warcinfo field: %s\nhave: %s" % (
-                want, fields)
-        # the UA belongs in warcinfo as operator, not as a browser string
-        assert "operator: Mozilla" not in fields
-        manifest = json.loads(open(data_path).read())
-        assert manifest["item"] == "deviation:1"
-        assert manifest["pipeline_version"] == P.VERSION
-        assert manifest["item_count"] == 1 and manifest["archived"] == 1
-        assert manifest["failed"] == 0 and manifest["bad_items"] == []
-        assert manifest["results"][0]["record"]["images"][0]["route"] == "download"
-
-        # MoveFiles must promote both artefacts and clean up. The promoted WARC
-        # name carries dict_project/dict_id, which PrepareDirectories already
-        # set (from TRACKER_ID/ZSTD_DICT_ID); override with fixed values here
-        # only so the filename assertion below doesn't depend on whichever
-        # dictionary happens to be live when this test runs.
-        P.MoveFiles().process(item)
-        promoted = [f for f in os.listdir(tmp) if f.endswith(".warc.gz")]
-        assert promoted, os.listdir(tmp)
-        assert os.path.exists(item["upload_warc_path"])
-        assert not os.path.exists(os.path.join(tmp, base + "_data.txt"))
-        assert not os.path.exists(item["item_dir"])
-
-        # a page with nothing archivable marks bad-items for tracker retry cleanly
-        dacore.archive_url = lambda *a, **kw: {"images": [], "html_path": None,
-                                               "comments": [], "journal": None,
-                                               "profile": None}
-        item2 = _fake_item(tmp, "deviation:2")
-        P.run_archive_item(item2)
-        assert item2["bad_items"] == ["deviation:2"]
-        P.SetBadUrls().process(item2)
-        assert item2["item_name"] == ""
-    finally:
-        dacore.archive_url = real
-        shutil.rmtree(tmp, ignore_errors=True)
-    print("test_pipeline: ArchiveItem writes a per-item WARC + _data.txt, "
-          "MoveFiles promotes, empty pages raise")
-
-
-def test_archive_item_submits_backfeed_when_key_configured():
-    """Off by default (URLS_BACKFEED_KEY unset, as shipped): no call at all.
-    When an operator configures a real key, outlinks collected across the
-    whole batch are deduped and submitted in one call."""
-    tmp = tempfile.mkdtemp()
-    real = dacore.archive_url
-    real_submit = P.submit_backfeed
-    calls = []
-
-    dacore.archive_url = lambda url, d, warc=None, verify=False, log=print, delay=0.0, seen_images=None: {
-        "url": url, "html_path": os.path.join(d, "page.html"),
-        "images": [], "comments": [], "journal": None, "profile": None,
-        "outlinks": ["https://a.example/1", "https://shared.example/x"],
-    }
-    P.submit_backfeed = lambda items, key, log=print: calls.append((list(items), key))
-    try:
-        item = _fake_item(tmp, "deviation:10")
-        P.URLS_BACKFEED_KEY = None
-        P.run_archive_item(item)
-        assert calls == []   # unset by default -> never called
-
-        dacore.archive_url = lambda url, d, warc=None, verify=False, log=print, delay=0.0, seen_images=None: {
-            "url": url, "html_path": os.path.join(d, "page.html"),
-            "images": [], "comments": [], "journal": None, "profile": None,
-            "outlinks": ["https://shared.example/x", "https://b.example/2"],
-        }
-        item2 = _fake_item(tmp, "deviation:11")
-        P.URLS_BACKFEED_KEY = "urls-testkey123"
-        P.run_archive_item(item2)
-        assert len(calls) == 1
-        items, key = calls[0]
-        assert key == "urls-testkey123"
-        assert sorted(items) == sorted(
-            ["https://shared.example/x", "https://b.example/2"])
-    finally:
-        dacore.archive_url = real
-        P.submit_backfeed = real_submit
-        P.URLS_BACKFEED_KEY = None
-        shutil.rmtree(tmp, ignore_errors=True)
-    print("test_pipeline: ArchiveItem submits deduped batch outlinks to the "
-          "backfeed only when an operator has configured a real key")
-
-
-
-def test_move_files_rejects_empty():
-    tmp = tempfile.mkdtemp()
-    try:
-        item = _fake_item(tmp, "deviation:3")
-        try:
-            P.MoveFiles().process(item)
-            raise AssertionError("empty WARC was promoted")
-        except Exception as exc:
-            assert "empty" in str(exc)
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-    print("test_pipeline: MoveFiles refuses an empty WARC")
-
-
-def test_multi_item():
-    """deviantart-grab packs 1000 NUL-separated ids into one item."""
-    names = ["deviation:%d" % (700000000 + i) for i in range(5)]
-    item_name = "\0".join(names)
-
-    item = _Item(item_name=item_name, data_dir=tempfile.mkdtemp())
-    P.ResolveItem().process(item)
-    assert item["item_count"] == 5, item["item_count"]
-    assert [s["name"] for s in item["subitems"]] == names
-    assert item["url"].endswith("/d/" + dacore.b36(700000000)), item["url"]
-    # the whole NUL string must never be treated as one id
-    assert "\0" not in item["url"] and "\x00" not in item["url"]
-
-    P.PrepareDirectories(warc_prefix="deviantart").process(item)
-    calls = []
-    real = dacore.archive_url
-
-    def fake(url, d, warc=None, verify=False, log=print, delay=0.0, seen_images=None):
-        calls.append(url)
-        if url.endswith(dacore.b36(700000002)):
-            raise dacore.DAError("HTTP 404 for " + url)      # one dead sub-item
-        if url.endswith(dacore.b36(700000003)):
-            return {"images": [], "html_path": None, "comments": [],
-                    "journal": None, "profile": None}          # one empty page
-        warc.write_record("response", url, b"<html>x</html>",
-                          "text/html", http_head=b"HTTP/1.1 200 OK\r\n\r\n")
-        return {"url": url, "html_path": "h", "images": [], "comments": [],
-                "journal": None, "profile": None}
-
-    dacore.archive_url = fake
-    P.DELAY = 0.0
-    try:
-        P.run_archive_item(item)
-    finally:
-        dacore.archive_url = real
-    assert len(calls) == 5, calls
-    base = item["warc_file_base"]
-    manifest = json.loads(open(os.path.join(item["item_dir"],
-                                            base + "_data.txt")).read())
-    assert manifest["item_count"] == 5, manifest
-    assert manifest["archived"] == 3, manifest
-    assert manifest["failed"] == 2, manifest
-    assert len(manifest["bad_items"]) == 2
-    bad_path = os.path.join(item["item_dir"], base + "_bad-items.txt")
-    assert os.path.exists(bad_path)
-    # BARE names, one per line -- the format SetBadUrls / deviantart.lua use.
-    # Reasons belong in the manifest, not here.
-    badlines = open(bad_path).read().strip().split("\n")
-    assert badlines == [names[2], names[3]], badlines
-    assert "\t" not in open(bad_path).read(), "bad-items.txt must be bare names"
-    reasons = manifest["bad_item_reasons"]
-    assert set(reasons) == {names[2], names[3]}, reasons
-    assert "404" in reasons[names[2]]
-    assert reasons[names[3]] == "nothing archivable"
-    # and SetBadUrls must be able to consume that file
-    P.SetBadUrls().process(item)
-    assert item["item_name"].split("\0") == [names[0], names[1], names[4]], \
-        item["item_name"]
-
-    # all sub-items failing must fail the item so the tracker requeues it
-    item2 = _Item(item_name="deviation:1\0deviation:2",
-                  data_dir=tempfile.mkdtemp())
-    P.ResolveItem().process(item2)
-    P.PrepareDirectories(warc_prefix="deviantart").process(item2)
-    dacore.archive_url = lambda *a, **kw: (_ for _ in ()).throw(
-        dacore.DAError("HTTP 403 for all"))
-    try:
-        P.run_archive_item(item2)
-        assert item2["bad_items"] == ["deviation:1", "deviation:2"]
-        P.SetBadUrls().process(item2)
-        assert item2["item_name"] == ""
-    finally:
-        dacore.archive_url = real
-    print("test_pipeline: 1000-item multi-item shape, per-sub-item failure "
-          "isolation, bad-items list")
-
-
-def test_waf_circuit_breaker():
-    """A streak of WAF-like (403) failures must abort the REST of a multi-item
-    WARC unattempted, instead of grinding through up to MULTI_ITEM_SIZE
-    sub-items at full request rate against an IP the site has already blocked.
-
-    da_crawl.py (the standalone tool) has had this (`--waf-abort`) from the
-    start; the warrior task did not.
-    """
-    names = ["deviation:%d" % (700001000 + i) for i in range(7)]
-    item = _Item(item_name="\0".join(names), data_dir=tempfile.mkdtemp())
-    P.ResolveItem().process(item)
-    P.PrepareDirectories(warc_prefix="deviantart").process(item)
-
-    calls = []
-    real = dacore.archive_url
-
-    def fake(url, d, warc=None, verify=False, log=print, delay=0.0, seen_images=None):
-        calls.append(url)
-        # names[0] succeeds (so `done` is non-empty and the item does not
-        # raise outright); the next three 403, tripping a WAF_ABORT=3 streak
-        # before names[4:] are ever attempted.
-        if url.endswith(dacore.b36(700001000)):
-            warc.write_record("response", url, b"<html>x</html>",
-                              "text/html", http_head=b"HTTP/1.1 200 OK\r\n\r\n")
-            return {"url": url, "html_path": "h", "images": [], "comments": [],
-                    "journal": None, "profile": None}
-        raise dacore.DAError("HTTP 403 for " + url)
-
-    dacore.archive_url = fake
-    saved_delay, saved_waf = P.DELAY, P.WAF_ABORT
-    P.DELAY, P.WAF_ABORT = 0.0, 3
-    try:
-        P.run_archive_item(item)
-    finally:
-        dacore.archive_url = real
-        P.DELAY, P.WAF_ABORT = saved_delay, saved_waf
-
-    # only names[0:4] were actually attempted; names[4:] were never called
-    assert len(calls) == 4, calls
-    assert all(n not in " ".join(calls) for n in names[4:])
-    base = item["warc_file_base"]
-    manifest = json.loads(open(os.path.join(item["item_dir"],
-                                            base + "_data.txt")).read())
-    assert manifest["archived"] == 1 and manifest["failed"] == 6, manifest
-    reasons = manifest["bad_item_reasons"]
-    for n in names[1:4]:
-        assert "403" in reasons[n] and "aborted" not in reasons[n], reasons
-    for n in names[4:]:
-        assert "aborted" in reasons[n] and "WAF-like" in reasons[n], reasons
-    print("test_pipeline: WAF-streak circuit breaker stops attempting after "
-          "3 consecutive 403s, marks the rest aborted without retrying them")
-
-
-def test_multi_item_url():
-    """`/multi=N/` must be in the GetItemFromTracker URL path."""
-    assert P.MULTI_ITEM_SIZE == 1000, P.MULTI_ITEM_SIZE
-    calls = [c for c in _TrackerTask.calls if c[0] == "_TrackerTask"]
-    get_calls = [c for c in calls if c[1] and "multi=" in str(c[1][0])]
-    assert get_calls, "no tracker call carried /multi=/ : %r" % [c[1] for c in calls]
-    url = get_calls[0][1][0]
-    assert url == "https://%s/%s/multi=1000/" % (P.TRACKER_HOST, P.TRACKER_ID), url
-    print("test_pipeline: GetItemFromTracker asks for 1000-item batches: %s" % url)
-
-
-def test_set_bad_urls():
-    """SetBadUrls drops aborted sub-items so they are not reported as done."""
-    names = ["deviation:%d" % (800000000 + i) for i in range(4)]
-    item = _Item(item_name="\0".join(names), data_dir=tempfile.mkdtemp())
-    item["item_dir"] = item["data_dir"]
-    item["warc_file_base"] = "deviantart-x"
-    # ArchiveItem's output format: bare names, one per line
-    with open(os.path.join(item["item_dir"],
-                           "deviantart-x_bad-items.txt"), "w") as fh:
-        fh.write("%s\n%s\n" % (names[1], names[2]))
-    P.SetBadUrls().process(item)
-    assert item["item_name_original"] == "\0".join(names)
-    assert item["item_name"].split("\0") == [names[0], names[3]], item["item_name"]
-
-    # no bad-items file at all -> nothing removed, original preserved
-    item2 = _Item(item_name="\0".join(names), data_dir=tempfile.mkdtemp())
-    item2["item_dir"] = item2["data_dir"]
-    item2["warc_file_base"] = "deviantart-y"
-    P.SetBadUrls().process(item2)
-    assert item2["item_name"] == "\0".join(names), item2["item_name"]
-
-    # an id that is not ours must be logged, not fatal
-    with open(os.path.join(item2["item_dir"],
-                           "deviantart-y_bad-items.txt"), "w") as fh:
-        fh.write("deviation:999\n\n%s\n" % names[0])
-    P.SetBadUrls().process(item2)
-    assert item2["item_name"].split("\0") == names[1:], item2["item_name"]
-    print("test_pipeline: SetBadUrls trims item_name, tolerates unknown/blank ids")
-
-
-def test_maybe_send_done():
-    """Empty item_name -> complete_item (release the claim); else enqueue."""
-    t = P.MaybeSendDoneToTracker(tracker_url="https://x/y", stats=None)
-    assert t.complete_item(_Item(item_name="")) == "completed"
-    assert t.enqueue(_Item(item_name="deviation:1")) == "enqueued"
-    print("test_pipeline: MaybeSendDoneToTracker releases empty items, "
-          "reports the rest")
-
-
-def test_fallback_ladder_is_wired_in():
-    """The warrior reaches dacore ONLY through `archive_url`, so anything not
-    transitively reachable from it does not exist as far as a warrior is
-    concerned. This pins that reachability by AST call-graph traversal, so a
-    future refactor cannot quietly orphan a fallback route.
-
-    Two lists are asserted: what MUST be reachable (the try-then-fall-back
-    ladder), and what is deliberately NOT (so adding it is a conscious change
-    that has to update this test).
-    """
-    import ast
-    import collections
-    src = open(os.path.join(ROOT, "dacore.py")).read()
-    tree = ast.parse(src)
-    funcs = {n.name: n for n in tree.body
-             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
-    graph = collections.defaultdict(set)
-    for name, node in funcs.items():
-        for sub in ast.walk(node):
-            if isinstance(sub, ast.Call):
-                f = sub.func
-                if isinstance(f, ast.Name) and f.id in funcs:
-                    graph[name].add(f.id)
-                elif isinstance(f, ast.Attribute) and f.attr in funcs:
-                    graph[name].add(f.attr)
-    seen, stack = set(), ["archive_url"]
-    while stack:
-        n = stack.pop()
-        if n in seen or n not in funcs:
-            continue
-        seen.add(n)
-        stack.extend(graph[n])
-
-    must = [
-        # page -> metadata
-        "fetch_page_html", "extract_metadata", "initial_state",
-        "_js_string_literal", "extract_journal", "extract_comments",
-        "walk_comments", "extract_profile", "meta_from_preview_url",
-        # image ladder
-        "download_fullres", "probe_native", "fetch_crop", "crop_url",
-        "_offsets", "png_phys", "http_get",
-    ]
-    missing = [m for m in must if m not in seen]
-    assert not missing, "unreachable from archive_url (dead in the warrior): %s" % missing
-
-    # Deliberately NOT wired into the warrior. Each is a real fallback that
-    # lives in dacore and is used by the standalone scripts; if you wire one in,
-    # update this list and the README's readiness section.
-    not_wired = ["wayback_snapshots", "meta_from_wayback",      # Wayback recovery
-                 "ops_token", "ops_token_variants", "ops_token_prefix",
-                 "token_signature", "meta_from_token_parts",    # token rebuild
-                 "sitemap_urls", "sitemap_children"]           # discovery
-    still_absent = [n for n in not_wired if n not in seen]
-    assert still_absent == not_wired, (
-        "reachability changed; re-decide and update this list: now reachable=%s"
-        % [n for n in not_wired if n in seen])
-    print("test_pipeline: archive_url reaches all %d ladder functions; %d "
-          "fallbacks confirmed still warrior-unreachable (Wayback, token "
-          "rebuild, sitemaps)" % (len(must), len(not_wired)))
-
-
-def test_pipeline_shape():
-    names = []
-    for t in P.pipeline.tasks:
-        inner = t.task if isinstance(t, LimitConcurrent) else t
-        names.append(getattr(inner, "name", type(inner).__name__))
-    assert names[0] == "CheckIP", names
-    assert names[1] == "tracker-stub", names      # GetItemFromTracker
-    assert "ResolveItem" in names and "PrepareDirectories" in names
-    assert "ArchiveItem" in names
-    # SetBadUrls sits between the download and the stats upload, as in
-    # deviantart-grab, so aborted ids are gone before anything is reported
-    assert names.index("SetBadUrls") == names.index("ArchiveItem") + 1, names
-    # seesaw's own tracker tasks are all stubbed to one name; there must be four
-    # of them (GetItemFromTracker, PrepareStatsForTracker, UploadWithTracker
-    # inside LimitConcurrent, MaybeSendDoneToTracker)
-    assert names.count("tracker-stub") == 4, names
-    assert names.index("CheckIntegrity") == names.index("SetBadUrls") + 1, names
-    assert names.index("SetBadUrls") < len(names) - 1 - names[::-1].index(
-        "tracker-stub"), names
-    assert names[-1] == "tracker-stub", \
-        "pipeline must end with MaybeSendDoneToTracker"
-    assert isinstance(P.pipeline.tasks[-1], P.MaybeSendDoneToTracker)
-    assert len(P.pipeline.tasks) == 11, (len(P.pipeline.tasks), names)
-    assert P.project.title == "DeviantArt"
-    assert P.VERSION and re.match(r"^\d{8}\.\d+$", P.VERSION), P.VERSION
-    print("test_pipeline: %d canonical stages %s" % (len(P.pipeline.tasks),
-                                                     " -> ".join(names)))
-
-
-
-
-def test_at_compliance_extras():
-    ai = P.ArchiveItem()
-    assert isinstance(ai, P.ExternalProcess)
-    assert "--worker" in ai.args
-    upload_tasks = [
-        (t.task if isinstance(t, LimitConcurrent) else t)
-        for t in P.pipeline.tasks
-        if isinstance((t.task if isinstance(t, LimitConcurrent) else t), _TrackerTask)
-        and "files" in (t.task if isinstance(t, LimitConcurrent) else t).kwargs
-    ]
-    assert len(upload_tasks) == 1 and len(upload_tasks[0].kwargs["files"]) == 1
-    tmp = tempfile.mkdtemp()
-    try:
-        warc_path = os.path.join(tmp, "ok.warc.gz")
-        w = warcutil.WarcWriter(warc_path, compress="gzip")
-        w.write_record("response", "https://example.com/", b"ok", "text/plain",
-                       http_head=b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
-        w.close()
-        it = _Item(item_name="x", warc_path=warc_path, item_dir=tmp, warc_file_base="ok", warc_ext="gz")
-        P.CheckIntegrity().process(it)
-    finally:
-        shutil.rmtree(tmp)
-    print("test_pipeline: ExternalProcess, 1-file UploadWithTracker, and CheckIntegrity verified")
-
-
-def main():
-    test_resolve()
-    test_prepare_dirs()
-    test_archive_item()
-    test_archive_item_submits_backfeed_when_key_configured()
-    test_multi_item()
-    test_waf_circuit_breaker()
-    test_set_bad_urls()
-    test_maybe_send_done()
-    test_move_files_rejects_empty()
-    test_multi_item_url()
-    test_fallback_ladder_is_wired_in()
-    test_pipeline_shape()
-    test_at_compliance_extras()
-    print("test_pipeline: all passed")
-
-
-if __name__ == "__main__":
-    main()
+LUA_TEST_BODY = 'dofile("deviantart.lua")\nlocal basexx = require("basexx")\nlocal cjson = require("cjson")\nlocal function to_url64(s) return (basexx.to_base64(s):gsub("%+", "-"):gsub("/", "_"):gsub("=", "")) end\nlocal pay = to_url64(cjson.encode({\n  aud = {"urn:app:file.download"},\n  obj = {{{path="/f/11111111-1111-1111-1111-111111111111/testart.png"}}},\n}))\nlocal hdr2 = to_url64(\'{"typ":"JWT"}\')\nlocal tok2 = hdr2 .. "." .. pay .. ".sig123"\nlocal tmp_f = os.getenv("item_dir") .. "/dev.html"\nlocal fh = assert(io.open(tmp_f, "w"))\nfh:write(\'<html><img src="https://a.deviantart.net/avatars/t/e/test.png">https://images-wixmp-abc123.wixmp.com/f/11111111-1111-1111-1111-111111111111/testart.png token=\' .. tok2 .. \'</html>\')\nfh:close()\nlocal urls = wget.callbacks.get_urls(tmp_f, "https://www.deviantart.com/d/9pcfo9", false, nil)\nlocal got = {}\nfor _, u in ipairs(urls) do got[u.url] = true end\nassert(got["https://a.deviantart.net/avatars/t/e/test.png"], "expected avatar")\nassert(got["https://images-wixmp-abc123.wixmp.com/f/11111111-1111-1111-1111-111111111111/testart.png?token=" .. tok2], "expected wixmp download token url")\nassert(wget.callbacks.write_to_warc({url="https://www.deviantart.com/d/9pcfo9"}, {statcode=200, local_file=tmp_f}) == true)\nprint("LUA_TESTS_OK")'

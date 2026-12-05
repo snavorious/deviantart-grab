@@ -39,15 +39,81 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import base64
+import gzip
 import hashlib
 import io
+import json
 import os
 import re
 import sys
 import tempfile
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import warcutil  # noqa: E402
+DICTIONARY_API = "https://legacy-api.arpa.li/dictionary"
+
+
+def sha1_digest(data):
+    return "sha1:" + base64.b32encode(hashlib.sha1(data).digest()).decode("ascii")
+
+
+def fetch_zstd_dict(project, cache_dir=None, log=print):
+    if cache_dir:
+        os.makedirs(cache_dir, exist_ok=True)
+    try:
+        import urllib.request
+        with urllib.request.urlopen(
+                "%s?project=%s" % (DICTIONARY_API, project), timeout=60) as r:
+            meta = json.loads(r.read().decode("utf-8"))
+        dict_id = str(meta["id"])
+        cached = os.path.join(cache_dir or "/tmp",
+                              "zstdict-%s-%s.zst" % (project, dict_id))
+        if not os.path.exists(cached):
+            with urllib.request.urlopen(meta["url"], timeout=120) as r:
+                raw = r.read()
+            if hashlib.sha256(raw).hexdigest() != meta["sha256"]:
+                raise ValueError("dictionary sha256 mismatch")
+            import zstandard
+            if raw[:4] == b"\x28\xb5\x2f\xfd":
+                raw = zstandard.ZstdDecompressor().decompress(raw)
+            with open(cached, "wb") as fh:
+                fh.write(raw)
+            log("cached zstd dictionary %s (%d bytes)" % (dict_id, len(raw)))
+        with open(cached, "rb") as fh:
+            return fh.read()
+    except Exception as exc:
+        log("zstd dictionary unavailable (%s); falling back to gzip" % exc)
+        return None
+
+
+def read_records(path, zstd_dict=None):
+    data = open(path, "rb").read()
+    if path.endswith(".zst") or data[:4] in (b"\x28\xb5\x2f\xfd",
+                                             b"\x5d\x2a\x4d\x18"):
+        import zstandard
+        dctx = zstandard.ZstdDecompressor(
+            dict_data=zstandard.ZstdCompressionDict(zstd_dict)
+            if zstd_dict else None)
+        with dctx.stream_reader(io.BytesIO(data)) as r:
+            raw = r.read()
+    else:
+        raw = gzip.decompress(data)
+
+    pos, n = 0, len(raw)
+    while pos < n:
+        sep = raw.find(b"\r\n\r\n", pos)
+        if sep == -1:
+            break
+        header_text = raw[pos:sep].decode("utf-8", "replace")
+        length = 0
+        for line in header_text.split("\r\n")[1:]:
+            if line.lower().startswith("content-length:"):
+                length = int(line.split(":", 1)[1].strip())
+                break
+        body_start = sep + 4
+        payload = raw[body_start:body_start + length]
+        yield header_text, payload
+        pos = body_start + length + 4
+
 
 CROP_RE = re.compile(r"/v1/crop/w_(\d+),h_(\d+),x_(\d+),y_(\d+)/")
 
@@ -59,8 +125,7 @@ def iter_records(path, zstd_dict=None):
     sha1(payload) == WARC-Payload-Digest for every record type. `http_head` is
     the framing bytes (b"" for `resource`/`warcinfo`).
     """
-    for idx, (head, block) in enumerate(warcutil.read_records(path,
-                                                             zstd_dict=zstd_dict)):
+    for idx, (head, block) in enumerate(read_records(path, zstd_dict=zstd_dict)):
         headers = {}
         for line in head.split("\r\n")[1:]:
             if ": " in line:
@@ -83,7 +148,7 @@ EXT = {"text/html": ".html", "application/json": ".json",
 def load_dict(project, cache_dir=None):
     if not project:
         return None
-    d = warcutil.fetch_zstd_dict(project, cache_dir=cache_dir, log=lambda *_: None)
+    d = fetch_zstd_dict(project, cache_dir=cache_dir, log=lambda *_: None)
     if not d:
         sys.exit("could not fetch the zstd dictionary for project %r" % project)
     return d
@@ -177,7 +242,7 @@ def main(argv=None):
         all_recs = [(h.get("WARC-Target-URI"), h, p) for _, h, p, _ in records]
 
         def digest_ok(h, p):
-            return h.get("WARC-Payload-Digest", "") == warcutil.sha1_digest(p)
+            return h.get("WARC-Payload-Digest", "") == sha1_digest(p)
 
         def audit_image(img):
             """No single record holds the full-resolution file any more (see
@@ -310,7 +375,7 @@ def main(argv=None):
         out = os.path.join(args.out_dir, "%03d-%s%s" % (idx, name, ext))
         with open(out, "wb") as fh:
             fh.write(p)          # body only: the HTTP head is NOT written out
-        digest = warcutil.sha1_digest(p)
+        digest = sha1_digest(p)
         # warcinfo has no "payload" concept distinct from its block (it's not
         # HTTP-framed), so warcio gives it a WARC-Block-Digest only -- check
         # against that instead of a WARC-Payload-Digest that doesn't exist.
@@ -320,7 +385,7 @@ def main(argv=None):
         ok = good
         if hhead:
             # block digest must cover head+body
-            bd = warcutil.sha1_digest(hhead + p)
+            bd = sha1_digest(hhead + p)
             ok = ok and bd == h.get("WARC-Block-Digest")
         print("extracted %s  (%d bytes, payload-digest %s%s)"
               % (out, len(p), "OK" if good else "MISMATCH!",
