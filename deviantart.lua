@@ -3,6 +3,7 @@ local http = require("socket.http")
 local https = require("ssl.https")
 local cjson = require("cjson")
 local basexx = require("basexx")
+local utf8 = require("utf8")
 
 local item_dir = os.getenv("item_dir")
 local warc_file_base = os.getenv("warc_file_base")
@@ -22,6 +23,38 @@ local abortgrab = false
 local killgrab = false
 local bad_items = {}
 local retry_url = false
+local tries = 0
+local last_status_code = 200
+
+local download_fallback_meta = {}
+local wb_tried = {}
+local discovered_outlinks = {}
+
+local function is_internal_host(host)
+  if not host or host == "" then
+    return true
+  end
+  host = string.lower(host)
+  for _, d in ipairs({"deviantart.com", "deviantart.net", "wixmp.com", "sta.sh", "fav.me", "archive.org"}) do
+    if host == d or string.match(host, "%." .. string.gsub(d, "%.", "%%.") .. "$") then
+      return true
+    end
+  end
+  return false
+end
+
+local function extract_outlinks(text)
+  if not text or text == "" then
+    return
+  end
+  for u in string.gmatch(text, [=[https?://[^%s<>'")%]]+]=]) do
+    u = string.gsub(u, [=[[%)%.,;:!%?'" ]+$]=], "")
+    local host = string.match(u, "^https?://([^/:]+)")
+    if host and not is_internal_host(host) then
+      discovered_outlinks[u] = true
+    end
+  end
+end
 
 abort_item = function(item)
   abortgrab = true
@@ -72,6 +105,288 @@ local function decode_jwt_payload(tok)
   return obj
 end
 
+local function js_string_literal(text, start_idx)
+  local out = {}
+  local i = start_idx + 1
+  local n = #text
+  local simple = {
+    n = "\n", t = "\t", r = "\r", b = "\b", f = "\f",
+    ["'"] = "'", ['"'] = '"', ["\\"] = "\\", ["/"] = "/",
+  }
+  while i <= n do
+    local c = string.sub(text, i, i)
+    if c == '"' then
+      return table.concat(out)
+    end
+    if c ~= "\\" then
+      out[#out + 1] = c
+      i = i + 1
+    else
+      i = i + 1
+      if i > n then
+        return nil
+      end
+      local e = string.sub(text, i, i)
+      if e == "u" then
+        local hex4 = string.sub(text, i + 1, i + 4)
+        local cp = (#hex4 == 4 and string.match(hex4, "^[0-9a-fA-F]+$")) and tonumber(hex4, 16) or nil
+        if cp then
+          out[#out + 1] = utf8.char(cp)
+          i = i + 5
+        else
+          out[#out + 1] = e
+          i = i + 1
+        end
+      elseif e == "x" then
+        local hex2 = string.sub(text, i + 1, i + 2)
+        local b = (#hex2 == 2 and string.match(hex2, "^[0-9a-fA-F]+$")) and tonumber(hex2, 16) or nil
+        if b then
+          out[#out + 1] = string.char(b)
+          i = i + 3
+        else
+          out[#out + 1] = e
+          i = i + 1
+        end
+      elseif simple[e] then
+        out[#out + 1] = simple[e]
+        i = i + 1
+      elseif e == "\n" then
+        i = i + 1
+      else
+        out[#out + 1] = e
+        i = i + 1
+      end
+    end
+  end
+  return nil
+end
+
+local function json_object_slice(text, start_idx)
+  local depth = 0
+  local in_str = false
+  local esc = false
+  local n = #text
+  for i = start_idx, n do
+    local c = string.sub(text, i, i)
+    if in_str then
+      if esc then
+        esc = false
+      elseif c == "\\" then
+        esc = true
+      elseif c == '"' then
+        in_str = false
+      end
+    else
+      if c == '"' then
+        in_str = true
+      elseif c == "{" then
+        depth = depth + 1
+      elseif c == "}" then
+        depth = depth - 1
+        if depth == 0 then
+          return string.sub(text, start_idx, i)
+        end
+      end
+    end
+  end
+  return nil
+end
+
+extract_initial_state = function(html)
+  local pos = string.find(html, "__INITIAL_STATE__", 1, true)
+  if not pos then
+    return nil
+  end
+  local win = string.sub(html, pos, pos + 4000000)
+  local jp = string.find(win, "JSON.parse(", 1, true)
+  local brace = string.find(win, "{", 1, true)
+  if jp and (not brace or jp < brace) then
+    local q = string.find(win, '"', jp, true)
+    if q then
+      local inner = js_string_literal(win, q)
+      if inner then
+        local ok, obj = pcall(cjson.decode, inner)
+        if ok and type(obj) == "table" then
+          return obj
+        end
+        local ok2, obj2 = pcall(cjson.decode, string.gsub(inner, "\\'", "'"))
+        if ok2 and type(obj2) == "table" then
+          return obj2
+        end
+      end
+    end
+  end
+  if brace then
+    local blob = json_object_slice(win, brace)
+    if blob then
+      local ok, obj = pcall(cjson.decode, blob)
+      if ok and type(obj) == "table" then
+        return obj
+      end
+    end
+  end
+  return nil
+end
+
+local function ends_with(s, suffix)
+  if type(s) ~= "string" or type(suffix) ~= "string" then
+    return false
+  end
+  return #s >= #suffix and string.sub(s, -#suffix) == suffix
+end
+
+native_size_from_state = function(state, path)
+  if type(state) ~= "table" or not path then
+    return nil, nil
+  end
+  local visited = {}
+  local count = 0
+  local function walk(node)
+    if type(node) ~= "table" or visited[node] or count > 100000 then
+      return nil, nil
+    end
+    visited[node] = true
+    count = count + 1
+    if ends_with(node["baseUri"], path) or node["path"] == path then
+      local w = tonumber(node["width"])
+      local h = tonumber(node["height"])
+      if w and h and w > 0 and h > 0 and math.floor(w) == w and math.floor(h) == h then
+        return w, h
+      end
+    end
+    for _, v in pairs(node) do
+      if type(v) == "table" then
+        local w, h = walk(v)
+        if w and h then
+          return w, h
+        end
+      end
+    end
+    return nil, nil
+  end
+  return walk(state)
+end
+
+crop_url = function(meta, w, h, x, y)
+  local name = string.format("%s-crop-%d-%d.%s", meta.pretty_name, x, y, meta.ext)
+  return string.format("%s/v1/crop/w_%d,h_%d,x_%d,y_%d/%s?token=%s",
+    meta.base, w, h, x, y, name, meta.ops_token)
+end
+
+compute_tile_offsets = function(total, tile)
+  local offs = {}
+  local seen = {}
+  local y = 0
+  while y + tile < total do
+    if not seen[y] then
+      seen[y] = true
+      table.insert(offs, y)
+    end
+    y = y + tile
+  end
+  local last = total - tile
+  if last < 0 then last = 0 end
+  if not seen[last] then
+    seen[last] = true
+    table.insert(offs, last)
+  end
+  return offs
+end
+
+local function probe_ok(u)
+  local ok_req, _, code = pcall(https.request, {
+    url = u,
+    method = "GET",
+    headers = {["Referer"] = "https://www.deviantart.com/"},
+  })
+  return ok_req and code == 200
+end
+
+probe_native = function(meta)
+  if not meta.ops_token then
+    return nil, nil
+  end
+  -- Sanity-check: a real WixMP endpoint returns 200 at (0,0) and 400 at (65536,0)
+  if not probe_ok(crop_url(meta, 1, 1, 0, 0)) or probe_ok(crop_url(meta, 1, 1, 65536, 0)) then
+    return nil, nil
+  end
+  local function bound(axis)
+    local ok = 0
+    local x = 1024
+    while x <= 65536 do
+      local u = (axis == "x") and crop_url(meta, 1, 1, x, 0) or crop_url(meta, 1, 1, 0, x)
+      if not probe_ok(u) then
+        break
+      end
+      ok = x
+      x = x * 2
+    end
+    local lo, hi = ok, x
+    while hi - lo > 1 do
+      local mid = math.floor((lo + hi) / 2)
+      local u = (axis == "x") and crop_url(meta, 1, 1, mid, 0) or crop_url(meta, 1, 1, 0, mid)
+      if probe_ok(u) then
+        lo = mid
+      else
+        hi = mid
+      end
+    end
+    return lo + 1
+  end
+  return bound("x"), bound("y")
+end
+
+local function queue_crop_windows(meta, queue_url)
+  if not meta.ops_token then
+    return
+  end
+  local W, H = meta.width, meta.height
+  if not W or not H then
+    W, H = probe_native(meta)
+    meta.width, meta.height = W, H
+  end
+  if not W or not H then
+    W, H = meta.max_w, meta.max_h
+  end
+  local maxw = meta.max_w or W
+  local maxh = meta.max_h or H
+  if maxw >= W and maxh >= H then
+    queue_url(crop_url(meta, W, H, 0, 0))
+  else
+    local tw = math.min(maxw, W)
+    local th = math.min(maxh, H)
+    local xs = compute_tile_offsets(W, tw)
+    local ys = compute_tile_offsets(H, th)
+    for _, y in ipairs(ys) do
+      for _, x in ipairs(xs) do
+        queue_url(crop_url(meta, tw, th, x, y))
+      end
+    end
+  end
+end
+
+local function wayback_snapshots(orig_url)
+  local key = string.gsub(orig_url, "^https?://", "")
+  local q = "http://web.archive.org/cdx/search/cdx?url=" .. urlparse.escape(key)
+    .. "&output=text&fl=timestamp,original,statuscode&filter=statuscode:200&collapse=digest&limit=8"
+  local ok_req, body, code = pcall(http.request, q)
+  if not ok_req or code ~= 200 or not body or body == "" then
+    return {}
+  end
+  local out = {}
+  for line in string.gmatch(body, "[^\r\n]+") do
+    local ts, orig = string.match(line, "^(%d+)%s+(%S+)")
+    if ts and orig then
+      if not string.match(orig, "^https?://") then
+        orig = "https://" .. orig
+      end
+      table.insert(out, {ts = ts, url = "http://web.archive.org/web/" .. ts .. "id_/" .. orig})
+    end
+  end
+  table.sort(out, function(a, b) return a.ts > b.ts end)
+  return out
+end
+
 find_item = function(url)
   if item_map[url] then
     local raw = item_map[url]
@@ -100,6 +415,7 @@ set_item = function(url)
     if found["raw"] ~= item_name then
       abortgrab = false
       retry_url = false
+      tries = 0
       item_name = found["raw"]
       print("Archiving item " .. item_name)
     end
@@ -118,6 +434,7 @@ allowed = function(url, parenturl)
   return host == "deviantart.com" or string.match(host, "%.deviantart%.com$") ~= nil
       or host == "deviantart.net" or string.match(host, "%.deviantart%.net$") ~= nil
       or host == "wixmp.com" or string.match(host, "%.wixmp%.com$") ~= nil
+      or host == "web.archive.org"
 end
 
 wget.callbacks.download_child_p = function(urlpos, parent, depth, start_url_parsed, iri, verdict, reason)
@@ -131,11 +448,6 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
     return urls
   end
 
-  local html = read_file(file)
-  if not html or #html == 0 then
-    return urls
-  end
-
   local seen = {}
   local function queue_url(u)
     if not u or u == "" or seen[u] or processed(u) then
@@ -146,18 +458,84 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
     table.insert(urls, {url = u, headers = {["Referer"] = "https://www.deviantart.com/"}})
   end
 
-  if string.match(url, "^https?://[^/]*deviantart%.com/") then
+  -- Fallback from failed file.download token to /v1/crop/ windows
+  local fb_meta = download_fallback_meta[url]
+  if fb_meta and last_status_code ~= 200 then
+    queue_crop_windows(fb_meta, queue_url)
+    return urls
+  end
+
+  local is_da_page = string.match(url, "^https?://[^/]*deviantart%.com/") ~= nil
+  local wb_orig = string.match(url, "^https?://web%.archive%.org/web/%d+id_/(https?://.+)$")
+
+  -- Wayback CDX fallback when deviantart.com refuses (403 WAF) or 404s
+  if is_da_page and (last_status_code == 403 or last_status_code == 404) then
+    if not wb_tried[url] then
+      wb_tried[url] = true
+      local snaps = wayback_snapshots(url)
+      if #snaps > 0 then
+        queue_url(snaps[1].url)
+        return urls
+      end
+    end
+    if last_status_code == 403 then
+      abort_item()
+    end
+    return urls
+  end
+
+  local html = read_file(file)
+  if not html or #html == 0 then
+    return urls
+  end
+
+  if is_da_page or wb_orig then
+    local target_url = wb_orig or url
+    -- Guard against Wayback snapshots of DA fallback redirects when a numeric deviation id was requested
+    if wb_orig then
+      local dev_num = string.match(wb_orig, "%-(%d%d%d%d%d%d+)")
+      if dev_num and not string.find(html, dev_num, 1, true) then
+        return urls
+      end
+    end
+
+    extract_outlinks(html)
+
     -- Avatars
     for av in string.gmatch(html, '(https://a%.deviantart%.net/avatars[^"%s\\]+)') do
       queue_url(av)
     end
 
-    -- WixMP base URIs + JWT tokens (fullres file.download or image.operations fill/crop)
+    -- WixMP base URIs + JWT tokens (file.download or full-res /v1/crop/ tiling)
     local metas = {}
     for base in string.gmatch(html, "(https://images%-wixmp%-[a-f0-9]+%.wixmp%.com/f/[0-9a-f%-]+/[A-Za-z0-9_%-]+%.[A-Za-z0-9]+)") do
       if not metas[base] then
         local path = string.match(base, "wixmp%.com(/f/.+)$")
-        metas[base] = {base = base, path = path, download_token = nil, ops_token = nil, max_w = 1280, max_h = 1280}
+        local fname = string.match(path, "/([^/]+)$") or "deviantart"
+        local dev_prefix = string.match(fname, "^([^%-]+)") or "deviantart"
+        local ext = string.lower(string.match(base, "%.([A-Za-z0-9]+)$") or "jpg")
+        if ext == "jpeg" then ext = "jpg" end
+        metas[base] = {
+          base = base,
+          path = path,
+          ext = ext,
+          dev_prefix = dev_prefix,
+          pretty_name = nil,
+          download_token = nil,
+          ops_token = nil,
+          max_w = 1280,
+          max_h = 1280,
+          width = nil,
+          height = nil,
+        }
+      end
+    end
+
+    for pn in string.gmatch(html, "/([A-Za-z0-9_]+)%-[cfp][A-Za-z0-9_%-]*%.[A-Za-z]+") do
+      for _, m in pairs(metas) do
+        if not m.pretty_name and string.find(pn, m.dev_prefix, 1, true) then
+          m.pretty_name = pn
+        end
       end
     end
 
@@ -190,20 +568,47 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
       end
     end
 
+    local state = extract_initial_state(html)
     for _, m in pairs(metas) do
+      if not m.pretty_name then
+        m.pretty_name = "deviantart-" .. m.dev_prefix
+      end
+      if state then
+        local w, h = native_size_from_state(state, m.path)
+        if w and h then
+          m.width, m.height = w, h
+        end
+      end
       if m.download_token then
-        queue_url(m.base .. "?token=" .. m.download_token)
+        local dl_url = m.base .. "?token=" .. m.download_token
+        download_fallback_meta[dl_url] = m
+        queue_url(dl_url)
       elseif m.ops_token then
-        local ext = string.match(m.base, "%.([A-Za-z0-9]+)$") or "jpg"
-        queue_url(string.format("%s/v1/fill/w_%d,h_%d,q_100/image.%s?token=%s", m.base, m.max_w, m.max_h, ext, m.ops_token))
+        queue_crop_windows(m, queue_url)
       end
     end
 
-    -- Gallery deviation links when archiving a user gallery
-    local guser = string.match(url, "^https?://www%.deviantart%.com/([A-Za-z0-9_%-]+)/gallery")
+    -- Gallery deviation links + offset pagination when archiving a user gallery
+    local guser = string.match(target_url, "^https?://www%.deviantart%.com/([A-Za-z0-9_%-]+)/gallery")
     if guser then
-      for dev_url in string.gmatch(html, '(https://www%.deviantart%.com/' .. guser .. '/art/[A-Za-z0-9_%-]+%-%d+)') do
-        queue_url(dev_url)
+      local low_user = string.lower(guser)
+      for full_dev in string.gmatch(html, "(https://www%.deviantart%.com/[A-Za-z0-9_%-]+/art/[A-Za-z0-9_%-]+%-%d+)") do
+        local u_seg = string.match(full_dev, "^https://www%.deviantart%.com/([^/]+)/")
+        if u_seg and string.lower(u_seg) == low_user then
+          queue_url(full_dev)
+        end
+      end
+      for off in string.gmatch(html, "[?&]offset=(%d+)") do
+        local n = tonumber(off)
+        if n and n > 0 and n <= 50000 then
+          queue_url("https://www.deviantart.com/" .. guser .. "/gallery?offset=" .. tostring(n))
+        end
+      end
+      for off in string.gmatch(html, '"nextOffset"%s*:%s*(%d+)') do
+        local n = tonumber(off)
+        if n and n > 0 and n <= 50000 then
+          queue_url("https://www.deviantart.com/" .. guser .. "/gallery?offset=" .. tostring(n))
+        end
       end
     end
   end
@@ -214,6 +619,7 @@ end
 wget.callbacks.write_to_warc = function(url, http_stat)
   local status_code = http_stat["statcode"]
   local url_str = url["url"]
+  last_status_code = status_code
   set_item(url_str)
   if not item_name then
     abort_item()
@@ -221,6 +627,11 @@ wget.callbacks.write_to_warc = function(url, http_stat)
   end
 
   if status_code == 404 or status_code == 410 then
+    retry_url = false
+    return false
+  end
+  if status_code == 403 and string.match(url_str, "^https?://[^/]*deviantart%.com/") then
+    -- Allow get_urls to try Wayback fallback before aborting
     retry_url = false
     return false
   end
@@ -239,20 +650,42 @@ end
 wget.callbacks.httploop_result = function(url, err, http_stat)
   local status_code = http_stat["statcode"]
   local url_str = url["url"]
+  last_status_code = status_code
   if killgrab then
     return wget.actions.ABORT
   end
+  if string.sub(url_str, 1, 12) == "item-name://" then
+    set_item(url_str)
+    return wget.actions.EXIT
+  end
   set_item(url_str)
   if abortgrab then
-    return wget.actions.ABORT
+    abort_item()
+    return wget.actions.EXIT
+  end
+  if download_fallback_meta[url_str] and (status_code == 401 or status_code == 403 or status_code == 404) then
+    return wget.actions.EXIT
+  end
+  if (status_code == 403 or status_code == 404) and string.match(url_str, "^https?://[^/]*deviantart%.com/") then
+    return wget.actions.EXIT
   end
   if retry_url or status_code == 0 or status_code == 429 or status_code >= 500 then
     retry_url = false
-    os.execute("sleep 3")
-    abort_item()
-    return wget.actions.ABORT
+    tries = tries + 1
+    if tries > 5 then
+      tries = 0
+      abort_item()
+      return wget.actions.EXIT
+    end
+    local sleep_time = math.max(2, math.random(
+      math.floor(math.pow(2, tries - 0.5)),
+      math.floor(math.pow(2, tries))
+    ))
+    os.execute("sleep " .. sleep_time)
+    return wget.actions.CONTINUE
   end
   downloaded[url_str] = true
+  tries = 0
   return wget.actions.NOTHING
 end
 
@@ -264,6 +697,24 @@ wget.callbacks.finish = function(start_time, end_time, wall_time, numurls, total
       f:write(k .. "\n")
     end
     f:close()
+  end
+
+  local urls_key = os.getenv("DA_URLS_BACKFEED_KEY")
+  if urls_key and urls_key ~= "" then
+    local payload = nil
+    local count = 0
+    for item, _ in pairs(discovered_outlinks) do
+      payload = payload and (payload .. "\0" .. item) or item
+      count = count + 1
+      if count == 1000 then
+        https.request("https://legacy-api.arpa.li/backfeed/legacy/" .. urls_key, payload .. "\0")
+        payload = nil
+        count = 0
+      end
+    end
+    if payload then
+      https.request("https://legacy-api.arpa.li/backfeed/legacy/" .. urls_key, payload .. "\0")
+    end
   end
 end
 
