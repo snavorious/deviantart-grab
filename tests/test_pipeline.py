@@ -118,6 +118,39 @@ class TestPipeline(unittest.TestCase):
             self.assertFalse(os.path.exists(item["item_dir"]))
             self.assertTrue(os.path.exists("%(data_dir)s/%(warc_upload_name)s" % item))
 
+
+    def test_zstd_dict_path_and_wget_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = _load_pipeline(tmp)
+            self.assertIn("/usr/local/bin/wget-lua", open(os.path.join(REPO_DIR, "pipeline.py")).read())
+            zstd_mod = ns.get("zstandard")
+            if zstd_mod is None:
+                self.skipTest("zstandard not installed")
+            dict_bytes = zstd_mod.train_dictionary(
+                65536, [b"WARC/1.0\r\nContent-Length: 5\r\n\r\nhello"] * 20
+            ).as_bytes()
+            dict_path = os.path.join(tmp, "item.zstdict")
+            with open(dict_path, "wb") as dfh:
+                dfh.write(dict_bytes)
+            warc_path = os.path.join(tmp, "rot-0000.warc.zst")
+            cctx = zstd_mod.ZstdCompressor(dict_data=zstd_mod.ZstdCompressionDict(dict_bytes))
+            payload = b"WARC/1.0\r\nWARC-Type: response\r\n\r\nOK"
+            with open(warc_path, "wb") as wfh:
+                wfh.write(cctx.compress(payload))
+            ns["ZstdDict"].data = b"ROTATED_WRONG_DICT"
+            raw_f, reader = ns["_iter_warc_stream"]({
+                "item_dir": tmp,
+                "warc_file_base": "rot-0000",
+                "warc_ext": "zst",
+                "zstd_dict_path": dict_path,
+            })
+            try:
+                self.assertEqual(reader.read(), payload)
+            finally:
+                if reader is not raw_f:
+                    reader.close()
+                raw_f.close()
+
     def test_lua_script(self):
         lua_bin = _find_lua()
         if not lua_bin:
@@ -243,4 +276,5 @@ local pw, ph = probe_native(meta_probe)
 https.request = old_req
 assert(pw == 3000 and ph == 2000, "expected probed 3000x2000, got " .. tostring(pw) .. "x" .. tostring(ph))
 
+assert(find_item("item-name://deviation:12345").raw == "deviation:12345"); assert(wget.callbacks.httploop_result({url="item-name://deviation:12345"}, nil, {statcode=0}) == wget.actions.EXIT); assert(find_item("https://www.deviantart.com/artist/art/work-999") == nil)
 print("LUA_TESTS_OK")'''

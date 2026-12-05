@@ -388,21 +388,30 @@ local function wayback_snapshots(orig_url)
 end
 
 find_item = function(url)
-  if item_map[url] then
-    local raw = item_map[url]
-    local itype, val = string.match(raw, "^(deviation|user|url):(.+)$")
-    if itype and val then
+  local raw = item_map[url]
+  if not raw and string.sub(url, 1, 12) == "item-name://" then
+    raw = string.sub(url, 13)
+  end
+  if raw then
+    local itype, val = string.match(raw, "^([^:]+):(.+)$")
+    if (itype == "deviation" or itype == "user" or itype == "url") and val then
       return {["type"] = itype, ["value"] = val, ["raw"] = raw}
     end
     return {["type"] = "deviation", ["value"] = raw, ["raw"] = raw}
   end
-  local d = string.match(url, "^https?://www%.deviantart%.com/d/([A-Za-z0-9]+)")
-  if d then
-    return {["type"] = "deviation", ["value"] = d, ["raw"] = "deviation:" .. d}
-  end
-  local u = string.match(url, "^https?://www%.deviantart%.com/([A-Za-z0-9_%-]+)/gallery")
-  if u then
-    return {["type"] = "user", ["value"] = u, ["raw"] = "user:" .. u}
+  if not item_name then
+    local d = string.match(url, "^https?://www%.deviantart%.com/d/([A-Za-z0-9]+)")
+    if d then
+      return {["type"] = "deviation", ["value"] = d, ["raw"] = "deviation:" .. d}
+    end
+    local did = string.match(url, "^https?://www%.deviantart%.com/[^/]+/art/[^/]+%-(%d+)")
+    if did then
+      return {["type"] = "deviation", ["value"] = did, ["raw"] = "deviation:" .. did}
+    end
+    local u = string.match(url, "^https?://www%.deviantart%.com/([A-Za-z0-9_%-]+)/gallery")
+    if u then
+      return {["type"] = "user", ["value"] = u, ["raw"] = "user:" .. u}
+    end
   end
   return nil
 end
