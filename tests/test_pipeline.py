@@ -185,6 +185,8 @@ class TestPipeline(unittest.TestCase):
             env["item_dir"] = tmp
             env["warc_file_base"] = "test-0000"
             env["item_map"] = '{"https://www.deviantart.com/d/9pcfo9":"deviation:586766169"}'
+            env["DA_REQUEST_DELAY"] = "0"
+            env["DA_WAF_ABORT"] = "5"
             res = subprocess.run(
                 [lua_bin, test_path],
                 cwd=REPO_DIR,
@@ -256,13 +258,13 @@ for _, xy in ipairs({{0,0},{1220,0},{0,520},{1220,520}}) do
 end
 
 -- 3. Wayback CDX fallback on 403
-https.mock_responses["http://web.archive.org/cdx/search/cdx?url=www.deviantart.com%2Fd%2Fblocked1&output=text&fl=timestamp,original,statuscode&filter=statuscode:200&collapse=digest&limit=8"] = {
+https.mock_responses["https://web.archive.org/cdx/search/cdx?url=www.deviantart.com%2Fd%2Fblocked1&output=text&fl=timestamp,original,statuscode&filter=statuscode:200&collapse=digest&limit=8"] = {
   code = 200,
   body = "20250501000000 https://www.deviantart.com/d/blocked1 200\n"
 }
 assert(wget.callbacks.httploop_result({url="https://www.deviantart.com/d/blocked1"}, nil, {statcode=403}) == wget.actions.EXIT)
 local wb_urls = wget.callbacks.get_urls(nil, "https://www.deviantart.com/d/blocked1", false, nil)
-assert(#wb_urls == 1 and wb_urls[1].url == "http://web.archive.org/web/20250501000000id_/https://www.deviantart.com/d/blocked1", "expected wayback fallback")
+assert(#wb_urls == 1 and wb_urls[1].url == "https://web.archive.org/web/20250501000000id_/https://www.deviantart.com/d/blocked1", "expected wayback fallback")
 
 -- 4. probe_native() 1x1 crop boundary probing when __INITIAL_STATE__ lacks width/height
 local meta_probe = {
@@ -295,5 +297,63 @@ local pw, ph = probe_native(meta_probe)
 https.request = old_req
 assert(pw == 3000 and ph == 2000, "expected probed 3000x2000, got " .. tostring(pw) .. "x" .. tostring(ph))
 
-assert(find_item("item-name://deviation:12345").raw == "deviation:12345"); assert(wget.callbacks.httploop_result({url="item-name://deviation:12345"}, nil, {statcode=0}) == wget.actions.EXIT); assert(find_item("https://www.deviantart.com/artist/art/work-999") == nil)
+assert(find_item("item-name://deviation:12345").raw == "deviation:12345"); assert(wget.callbacks.httploop_result({url="item-name://deviation:12345"}, nil, {statcode=0}) == wget.actions.EXIT)
+-- Redirect attribution: canonical /art/<slug>-<id> and gallery pages must resolve
+-- to the seeded deviation (b36 reverse lookup), not the previous item in the batch.
+assert(find_item("https://www.deviantart.com/d/9pcfo9").raw == "deviation:586766169")
+assert(find_item("https://www.deviantart.com/testartist/art/some-work-586766169").raw == "deviation:586766169")
+assert(find_item("https://www.deviantart.com/otheruser/art/other-work-999999").raw == "deviation:999999")
+
+-- Wayback: a snapshot that is a fallback capture (never references the requested
+-- deviation id) is skipped for the next snapshot; ids in the URL gate the check.
+https.mock_responses["https://web.archive.org/cdx/search/cdx?url=www.deviantart.com%2Fartist%2Fart%2Fsome-work-123456789&output=text&fl=timestamp,original,statuscode&filter=statuscode:200&collapse=digest&limit=8"] = {
+  code = 200,
+  body = "20260101000000 https://www.deviantart.com/artist/art/some-work-123456789 200\n20250501000000 https://www.deviantart.com/artist/art/some-work-123456789 200\n",
+}
+assert(wget.callbacks.httploop_result({url="https://www.deviantart.com/artist/art/some-work-123456789"}, nil, {statcode=403}) == wget.actions.EXIT)
+local u_wb = wget.callbacks.get_urls(nil, "https://www.deviantart.com/artist/art/some-work-123456789", false, nil)
+assert(#u_wb == 1 and u_wb[1].url == "https://web.archive.org/web/20260101000000id_/https://www.deviantart.com/artist/art/some-work-123456789", "expected newest snapshot queued, got " .. (u_wb[1] and u_wb[1].url or "none"))
+local snapA = os.getenv("item_dir") .. "/snapA.html"
+local fha = assert(io.open(snapA, "wb"))
+fha:write("<html><title>another deviation by the same artist</title></html>")
+fha:close()
+local wbA = "https://web.archive.org/web/20260101000000id_/https://www.deviantart.com/artist/art/some-work-123456789"
+wget.callbacks.write_to_warc({url=wbA}, {statcode=200, local_file=snapA})
+local u_wb2 = wget.callbacks.get_urls(snapA, wbA, false, nil)
+assert(#u_wb2 == 1 and u_wb2[1].url == "https://web.archive.org/web/20250501000000id_/https://www.deviantart.com/artist/art/some-work-123456789", "expected walk to second snapshot, got " .. (u_wb2[1] and u_wb2[1].url or "none"))
+
+-- Wayback: when every image in a snapshot carries a blur-constrained token,
+-- the next snapshot is preferred (meta_from_wayback policy).
+https.mock_responses["https://web.archive.org/cdx/search/cdx?url=www.deviantart.com%2Fblurred%2Fart%2Fblur-work-987654321&output=text&fl=timestamp,original,statuscode&filter=statuscode:200&collapse=digest&limit=8"] = {
+  code = 200,
+  body = "20260101000000 https://www.deviantart.com/blurred/art/blur-work-987654321 200\n20250501000000 https://www.deviantart.com/blurred/art/blur-work-987654321 200\n",
+}
+assert(wget.callbacks.httploop_result({url="https://www.deviantart.com/blurred/art/blur-work-987654321"}, nil, {statcode=403}) == wget.actions.EXIT)
+local u_b = wget.callbacks.get_urls(nil, "https://www.deviantart.com/blurred/art/blur-work-987654321", false, nil)
+assert(#u_b == 1, "expected first snapshot queued")
+local snapB1 = os.getenv("item_dir") .. "/snapblur.html"
+local pay_blur = to_url64(cjson.encode({
+  aud = {"urn:service:image.operations"},
+  obj = {{{path="/f/66666666-6666-6666-6666-666666666666/blurart.png", width="<=1280", height="<=1280", blur="<=1280"}}},
+}))
+local tok_blur = hdr2 .. "." .. pay_blur .. ".sigblur"
+local fhb = assert(io.open(snapB1, "wb"))
+fhb:write('<html>https://images-wixmp-abc123.wixmp.com/f/66666666-6666-6666-6666-666666666666/blurart.png/v1/fullview/blur-fullview.png?token=' .. tok_blur .. ' 987654321</html>')
+fhb:close()
+local wbB1 = "https://web.archive.org/web/20260101000000id_/https://www.deviantart.com/blurred/art/blur-work-987654321"
+wget.callbacks.write_to_warc({url=wbB1}, {statcode=200, local_file=snapB1})
+local u_b2 = wget.callbacks.get_urls(snapB1, wbB1, false, nil)
+assert(#u_b2 == 1 and u_b2[1].url == "https://web.archive.org/web/20250501000000id_/https://www.deviantart.com/blurred/art/blur-work-987654321", "expected blur-constrained snapshot rejected for the next one, got " .. (u_b2[1] and u_b2[1].url or "none"))
+
+-- WAF breaker: five consecutive deviantart.com 403s abort the remaining items
+for i = 1, 5 do
+  wget.callbacks.httploop_result({url="https://www.deviantart.com/artist/art/waf-item-5550000" .. i}, nil, {statcode=403})
+end
+wget.callbacks.finish(0, 1, 1, 6, 100, 6)
+local bfh = assert(io.open(os.getenv("item_dir") .. "/test-0000_bad-items.txt", "r"))
+local bad = bfh:read("*all")
+bfh:close()
+assert(string.find(bad, "deviation:586766169", 1, true) ~= nil, "expected WAF-aborted seed in bad-items, got: " .. bad)
+-- records for aborted items are not written to the WARC
+assert(wget.callbacks.write_to_warc({url="https://www.deviantart.com/d/9pcfo9"}, {statcode=200, local_file=nil}) == false)
 print("LUA_TESTS_OK")'''

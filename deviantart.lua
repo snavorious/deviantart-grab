@@ -1,5 +1,4 @@
 local urlparse = require("socket.url")
-local http = require("socket.http")
 local https = require("ssl.https")
 local cjson = require("cjson")
 local basexx = require("basexx")
@@ -17,6 +16,53 @@ local item_type = nil
 local item_value = nil
 local item_name = nil
 
+-- da_crawl.py (the standalone tool) has had a --waf-abort circuit breaker
+-- since the start: after DA_WAF_ABORT consecutive 403s from deviantart.com,
+-- the remaining sub-items in the batch are marked aborted (not attempted),
+-- so the tracker re-issues them to another warrior instead of this IP
+-- grinding through up to 1000 items against a WAF that has already made
+-- its answer clear. wget can't stop requesting CLI start URLs from Lua,
+-- so the breaker here marks the unfinished items aborted (their error-page
+-- records are dropped from the WARC via the aborted_items checks and the
+-- items are re-issued) and counts completions so it never marks an item
+-- that made it into the WARC.
+local REQUEST_DELAY = tonumber(os.getenv("DA_REQUEST_DELAY") or "0.25") or 0.25
+local WAF_ABORT = tonumber(os.getenv("DA_WAF_ABORT") or "5") or 5
+
+-- Base36 decoder for deviation ids in /d/<b36> seed URLs.
+local function b36_to_number(s)
+  local n = 0
+  for i = 1, #s do
+    local c = string.lower(string.sub(s, i, i))
+    local d = string.byte(c)
+    d = (d >= 48 and d <= 57) and (d - 48)
+      or (d >= 97 and d <= 122) and (d - 97 + 10)
+      or nil
+    if not d then
+      return nil
+    end
+    n = n * 36 + d
+  end
+  return n
+end
+
+-- Numeric deviation id -> exact seed item name, built from the item_map at
+-- load time. A seed like "deviation:12345" seeds "https://www.deviantart.com/d/9ix";
+-- the deviation's canonical URL is "https://www.deviantart.com/<user>/art/<slug>-12345".
+-- The redirect means the URL fetched by wget is not the URL in item_map, so
+-- find_item's regex fallback (without this table) would attribute the page to
+-- a fresh "deviation:12345" instead of the actual seeded item.
+local dev_id_to_raw = {}
+for seed_url, raw in pairs(item_map) do
+  local d = string.match(seed_url, "^https?://[%w%-%.]*deviantart%.com/d/([A-Za-z0-9]+)/?$")
+  if d then
+    local n = tonumber(d) or b36_to_number(d)
+    if n then
+      dev_id_to_raw[string.format("%.0f", n)] = raw
+    end
+  end
+end
+
 local downloaded = {}
 local addedtolist = {}
 local abortgrab = false
@@ -27,12 +73,16 @@ local tries = 0
 local last_status_code = 200
 
 local download_fallback_meta = {}
-local wb_tried = {}
+local wb_snaps = {}
+local wb_snap_idx = {}
 local discovered_outlinks = {}
 local url_item = {}
 local aborted_items = {}
 local url_tries = {}
 local url_status = {}
+local completed_items = {}
+local waf_streak = 0
+local waf_tripped = false
 
 local function is_internal_host(host)
   if not host or host == "" then
@@ -57,6 +107,25 @@ local function extract_outlinks(text)
     if host and not is_internal_host(host) then
       discovered_outlinks[u] = true
     end
+  end
+end
+
+-- Outlinks must be extracted from the *decoded* user-authored content
+-- (TipTap journal/comment bodies, profile bio/website), not from the raw
+-- HTML: the raw page is mostly boilerplate (nav, schema.org, tracking), and
+-- the interesting parts are JSON string values inside __INITIAL_STATE__
+-- (slash-escaped URLs decode to plain ones there). Walking the decoded
+-- state catches exactly those strings.
+local function extract_outlinks_deep(node, depth)
+  depth = depth or 0
+  if depth > 12 or type(node) ~= "table" then
+    if type(node) == "string" then
+      extract_outlinks(node)
+    end
+    return
+  end
+  for _, v in pairs(node) do
+    extract_outlinks_deep(v, depth + 1)
   end
 end
 
@@ -303,7 +372,10 @@ compute_tile_offsets = function(total, tile)
 end
 
 local function probe_ok(u)
-  http.TIMEOUT = 15
+  https.TIMEOUT = 15
+  if REQUEST_DELAY > 0 then
+    os.execute("sleep " .. REQUEST_DELAY)
+  end
   local ok_req, _, code = pcall(https.request, {
     url = u,
     method = "GET",
@@ -376,11 +448,11 @@ local function queue_crop_windows(meta, queue_url)
 end
 
 local function wayback_snapshots(orig_url)
-  http.TIMEOUT = 15
+  https.TIMEOUT = 15
   local key = string.gsub(orig_url, "^https?://", "")
-  local q = "http://web.archive.org/cdx/search/cdx?url=" .. urlparse.escape(key)
+  local q = "https://web.archive.org/cdx/search/cdx?url=" .. urlparse.escape(key)
     .. "&output=text&fl=timestamp,original,statuscode&filter=statuscode:200&collapse=digest&limit=8"
-  local ok_req, body, code = pcall(http.request, q)
+  local ok_req, body, code = pcall(https.request, q)
   if not ok_req or code ~= 200 or not body or body == "" then
     return {}
   end
@@ -391,11 +463,34 @@ local function wayback_snapshots(orig_url)
       if not string.match(orig, "^https?://") then
         orig = "https://" .. orig
       end
-      table.insert(out, {ts = ts, url = "http://web.archive.org/web/" .. ts .. "id_/" .. orig})
+      table.insert(out, {ts = ts, url = "https://web.archive.org/web/" .. ts .. "id_/" .. orig})
     end
   end
   table.sort(out, function(a, b) return a.ts > b.ts end)
   return out
+end
+
+-- Pop the next snapshot candidate for an original URL, querying the CDX
+-- endpoint on first use. The original dacore.py walks up to 8 snapshots
+-- newest-first because the newest capture is not necessarily the best one:
+-- mature-gated deviations may carry an obj[].blur constraint in newer JWTs,
+-- and a capture taken at the moment of a fallback redirect may not reference
+-- the requested deviation at all. Callers skip a candidate once they know it
+-- is unusable, so keep the cursor here.
+local function queue_next_snapshot(orig, queue_url)
+  local snaps = wb_snaps[orig]
+  if snaps == nil then
+    snaps = wayback_snapshots(orig)
+    wb_snaps[orig] = snaps
+    wb_snap_idx[orig] = 1
+  end
+  local idx = wb_snap_idx[orig]
+  if idx <= #snaps then
+    wb_snap_idx[orig] = idx + 1
+    queue_url(snaps[idx].url)
+    return true
+  end
+  return false
 end
 
 find_item = function(url)
@@ -410,19 +505,25 @@ find_item = function(url)
     end
     return {["type"] = "deviation", ["value"] = raw, ["raw"] = raw}
   end
-  if not item_name then
-    local d = string.match(url, "^https?://www%.deviantart%.com/d/([A-Za-z0-9]+)")
-    if d then
-      return {["type"] = "deviation", ["value"] = d, ["raw"] = "deviation:" .. d}
-    end
-    local did = string.match(url, "^https?://www%.deviantart%.com/[^/]+/art/[^/]+%-(%d+)")
-    if did then
-      return {["type"] = "deviation", ["value"] = did, ["raw"] = "deviation:" .. did}
-    end
-    local u = string.match(url, "^https?://www%.deviantart%.com/([A-Za-z0-9_%-]+)/gallery")
-    if u then
-      return {["type"] = "user", ["value"] = u, ["raw"] = "user:" .. u}
-    end
+  -- Redirect attribution: deviantart.com 301/302s "/d/<b36>" to the canonical
+  -- "/<user>/art/<slug>-<id>", and the canonical is never in item_map. Resolve
+  -- the numeric deviation id back to the exact seed item name when possible.
+  -- This must run for every URL, not just the first item's URLs: in a
+  -- 1000-item batch every sub-item's page arrives at its redirected URL, and
+  -- gating this on `not item_name` attributes items 2..N to item 1.
+  local d = string.match(url, "^https?://[%w%-%.]*deviantart%.com/d/([A-Za-z0-9]+)")
+  if d then
+    local n = tonumber(d) or b36_to_number(d)
+    local mapped = (n and dev_id_to_raw[string.format("%.0f", n)]) or ("deviation:" .. d)
+    return {["type"] = "deviation", ["value"] = d, ["raw"] = mapped}
+  end
+  local did = string.match(url, "^https?://[%w%-%.]*deviantart%.com/[^/]+/art/[^/]+%-(%d+)")
+  if did then
+    return {["type"] = "deviation", ["value"] = did, ["raw"] = dev_id_to_raw[did] or ("deviation:" .. did)}
+  end
+  local u = string.match(url, "^https?://[%w%-%.]*deviantart%.com/([A-Za-z0-9_%-]+)/gallery")
+  if u then
+    return {["type"] = "user", ["value"] = u, ["raw"] = "user:" .. u}
   end
   return nil
 end
@@ -547,13 +648,8 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
 
   -- Wayback CDX fallback when deviantart.com refuses (403 WAF) or 404s
   if is_da_page and (code == 403 or code == 404) then
-    if not wb_tried[url] then
-      wb_tried[url] = true
-      local snaps = wayback_snapshots(url)
-      if #snaps > 0 then
-        queue_url(snaps[1].url)
-        return urls
-      end
+    if queue_next_snapshot(url, queue_url) then
+      return urls
     end
     if code == 403 then
       abort_item(owner)
@@ -572,16 +668,21 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
     if wb_orig then
       local dev_num = string.match(wb_orig, "%-(%d%d%d%d%d%d+)")
       if dev_num and not string.find(html, dev_num, 1, true) then
+        -- This capture is unusable: walk to the next snapshot of the page.
+        if queue_next_snapshot(wb_orig, queue_url) then
+          return urls
+        end
+        abort_item(owner)
         return urls
       end
     end
 
-    extract_outlinks(html)
+    -- JSON-embedded content escapes "/" as "\/"; normalize once so the URL
+    -- patterns below (avatars, WixMP base URIs, gallery links) match URLs
+    -- that only appear inside JSON.parse blocks as well.
+    html = string.gsub(html, "\\/", "/")
 
-    -- Avatars
-    for av in string.gmatch(html, '(https://a%.deviantart%.net/avatars[^"%s\\]+)') do
-      queue_url(av)
-    end
+    local state = extract_initial_state(html)
 
     -- WixMP base URIs + JWT tokens (file.download or full-res /v1/crop/ tiling)
     local metas = {}
@@ -632,6 +733,11 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
                     m.download_token = tok
                   elseif string.find(a, "image.operations", 1, true) then
                     m.ops_token = tok
+                    -- DA cryptographically enforces a blurred crop when this is
+                    -- set (mature/gated content); signed into the token itself.
+                    if o["blur"] ~= nil then
+                      m.ops_blur = true
+                    end
                     local w = tonumber(string.match(tostring(o["width"] or ""), "(%d+)"))
                     local h = tonumber(string.match(tostring(o["height"] or ""), "(%d+)"))
                     if w then m.max_w = w end
@@ -645,7 +751,39 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
       end
     end
 
-    local state = extract_initial_state(html)
+    -- Blur preference (dacore.py's meta_from_wayback policy): if every image
+    -- on this Wayback snapshot would have to come from blur-constrained
+    -- crop windows, try the next snapshot instead of settling for it.
+    if wb_orig then
+      local has_meta, has_dl, has_clean_ops = false, false, false
+      for _, m in pairs(metas) do
+        if m.download_token or m.ops_token then
+          has_meta = true
+          if m.download_token then
+            has_dl = true
+          elseif not m.ops_blur then
+            has_clean_ops = true
+          end
+        end
+      end
+      if has_meta and not has_dl and not has_clean_ops then
+        if queue_next_snapshot(wb_orig, queue_url) then
+          return urls
+        end
+      end
+    end
+
+    if state then
+      extract_outlinks_deep(state, 0)
+    else
+      extract_outlinks(html)
+    end
+
+    -- Avatars
+    for av in string.gmatch(html, '(https://a%.deviantart%.net/avatars[^"%s\\]+)') do
+      queue_url(av)
+    end
+
     for _, m in pairs(metas) do
       if not m.pretty_name then
         m.pretty_name = "deviantart-" .. m.dev_prefix
@@ -747,6 +885,34 @@ wget.callbacks.httploop_result = function(url, err, http_stat)
   if owner and aborted_items[owner] then
     abort_item(owner)
     return wget.actions.EXIT
+  end
+  -- WAF circuit breaker (dacore.py --waf-abort): count consecutive 403s
+  -- from deviantart.com pages; at the limit, mark every unfinished item in
+  -- the batch aborted so the tracker re-issues them elsewhere, and stop
+  -- writing their (-error-page-) records to the WARC.
+  local is_da_doc = string.match(url_str, "^https?://[%w%-%.]*deviantart%.com/") ~= nil
+  local is_wb = string.match(url_str, "^https?://web%.archive%.org/web/") ~= nil
+  if is_da_doc then
+    if status_code == 403 then
+      waf_streak = waf_streak + 1
+    else
+      waf_streak = 0
+      if owner then
+        completed_items[owner] = true
+      end
+    end
+    if not waf_tripped and waf_streak >= WAF_ABORT then
+      waf_tripped = true
+      io.stdout:write(string.format("Aborted after %d consecutive deviantart.com 403 responses (WAF); marking the remaining unfinished items aborted.\n", waf_streak))
+      io.stdout:flush()
+      for _, raw in pairs(item_map) do
+        if type(raw) == "string" and not completed_items[raw] and not aborted_items[raw] then
+          abort_item(raw)
+        end
+      end
+    end
+  elseif is_wb and status_code == 200 and owner then
+    completed_items[owner] = true
   end
   if download_fallback_meta[url_str] and (status_code == 401 or status_code == 403 or status_code == 404) then
     return wget.actions.EXIT
