@@ -804,11 +804,11 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
     end
 
     -- Gallery deviation links + offset pagination when archiving a user gallery
-    local guser = string.match(target_url, "^https?://www%.deviantart%.com/([A-Za-z0-9_%-]+)/gallery")
+    local guser = string.match(target_url, "^https?://[%w%-%.]*deviantart%.com/([A-Za-z0-9_%-]+)/gallery")
     if guser then
       local low_user = string.lower(guser)
-      for full_dev in string.gmatch(html, "(https://www%.deviantart%.com/[A-Za-z0-9_%-]+/art/[A-Za-z0-9_%-]+%-%d+)") do
-        local u_seg = string.match(full_dev, "^https://www%.deviantart%.com/([^/]+)/")
+      for full_dev in string.gmatch(html, "(https://[%w%-%.]*deviantart%.com/[A-Za-z0-9_%-]+/art/[A-Za-z0-9_%-]+%-%d+)") do
+        local u_seg = string.match(full_dev, "^https://[%w%-%.]*deviantart%.com/([^/]+)/")
         if u_seg and string.lower(u_seg) == low_user then
           queue_url(full_dev)
         end
